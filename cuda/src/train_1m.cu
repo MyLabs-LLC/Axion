@@ -23,6 +23,8 @@ struct Train1MConfig {
     std::string dtype = "uint16";
     size_t val_tokens = 0;
     bool allow_synthetic = false;
+    std::string load_relic = "";
+    bool sample_only = false;
     int micro_batch = 8;
     int n_microbatches = 4;
     int steps = 200;
@@ -73,6 +75,8 @@ Train1MConfig parse_args(int argc, char** argv) {
                 "  --precision MODE     fp6 (OCP MXFP6), bf16, or fp32 (default: fp6)\n"
                 "  --val-tokens N       Held-out tail tokens in memmap (default: 0)\n"
                 "  --allow-synthetic    Allow synthetic tokens if --data missing\n"
+                "  --load-relic PATH    Load existing AXINO6M/AXINO1M relic before train/sample\n"
+                "  --sample-only        Skip training and run CUDA haloscope inference\n"
                 "  --micro-batch N      Micro-batch sequences (default: 8)\n"
                 "  --n-microbatches N   Gradient accumulation microbatches (default: 4)\n"
                 "  --steps N            Optimizer steps (default: 200)\n"
@@ -109,6 +113,10 @@ Train1MConfig parse_args(int argc, char** argv) {
             cfg.val_tokens = static_cast<size_t>(std::stoull(need(i, a)));
         } else if (a == "--allow-synthetic") {
             cfg.allow_synthetic = true;
+        } else if (a == "--load-relic") {
+            cfg.load_relic = need(i, a);
+        } else if (a == "--sample-only") {
+            cfg.sample_only = true;
         } else if (a == "--micro-batch") {
             cfg.micro_batch = std::stoi(need(i, a));
         } else if (a == "--n-microbatches") {
@@ -148,131 +156,153 @@ int main(int argc, char** argv) {
         axino::print_device_banner(0);
 
         const auto dtype = axino::parse_token_dtype(cfg.dtype);
-        axino::TokenSource corpus(
-            cfg.data_path, cfg.model.vocab_size, dtype, cfg.val_tokens, cfg.allow_synthetic);
-        axino::Model1M model(cfg.model, cfg.micro_batch, cfg.seed);
+        axino::Model1M model(cfg.model, cfg.sample_only ? 1 : cfg.micro_batch, cfg.seed);
+        if (!cfg.load_relic.empty()) {
+            const uint64_t loaded_step = model.load_relic_auto(cfg.load_relic);
+            std::printf("Loaded relic %s (step=%ju)\n",
+                        cfg.load_relic.c_str(),
+                        static_cast<uintmax_t>(loaded_step));
+        }
 
         const int tokens_per_step = cfg.micro_batch * cfg.n_microbatches * cfg.model.seq_len;
         const double act_mb = static_cast<double>(model.activation_vram_bytes()) / (1024.0 * 1024.0);
         const double total_mb = static_cast<double>(model.total_vram_bytes()) / (1024.0 * 1024.0);
-        std::printf(
-            "model=axino-1m precision=%s params=%zu shape=(V=%d d=%d L=%d H=%d ff=%d S=%d) "
-            "vram=(act=%.1fMiB total=%.1fMiB) source=%s tok/step=%d steps=%d\n",
-            axino::precision_name(cfg.model.precision),
-            model.parameter_count(),
-            cfg.model.vocab_size,
-            cfg.model.d_model,
-            cfg.model.n_layers,
-            cfg.model.n_heads,
-            cfg.model.d_ff,
-            cfg.model.seq_len,
-            act_mb,
-            total_mb,
-            corpus.is_synthetic() ? "synthetic" : cfg.data_path.c_str(),
-            tokens_per_step,
-            cfg.steps);
 
-        const std::filesystem::path run_dir = std::filesystem::path("runs") / cfg.run_name;
-        const std::filesystem::path relic_dir = std::filesystem::path("relics") / cfg.run_name;
-        if (cfg.model.precision == axino::Precision::MXFP6) {
-            model.save_relic_mxfp6(relic_dir / "relic-0-PQ-mxfp6.bin", 0);
-        } else {
-            model.save_relic(relic_dir / "relic-0-PQ.bin", 0);
-        }
+        if (!cfg.sample_only) {
+            axino::TokenSource corpus(
+                cfg.data_path, cfg.model.vocab_size, dtype, cfg.val_tokens, cfg.allow_synthetic);
+            std::printf(
+                "model=axino-1m precision=%s params=%zu shape=(V=%d d=%d L=%d H=%d ff=%d S=%d) "
+                "vram=(act=%.1fMiB total=%.1fMiB) source=%s tok/step=%d steps=%d\n",
+                axino::precision_name(cfg.model.precision),
+                model.parameter_count(),
+                cfg.model.vocab_size,
+                cfg.model.d_model,
+                cfg.model.n_layers,
+                cfg.model.n_heads,
+                cfg.model.d_ff,
+                cfg.model.seq_len,
+                act_mb,
+                total_mb,
+                corpus.is_synthetic() ? "synthetic" : cfg.data_path.c_str(),
+                tokens_per_step,
+                cfg.steps);
 
-        axino::JsonlLogger logger(run_dir);
-        const size_t mb_tokens =
-            static_cast<size_t>(cfg.micro_batch) * static_cast<size_t>(cfg.model.seq_len);
-        std::vector<uint32_t> h_x(mb_tokens);
-        std::vector<uint32_t> h_y(mb_tokens);
-        const float grad_scale = 1.0f / static_cast<float>(cfg.n_microbatches);
-
-        for (int step = 0; step < cfg.steps; ++step) {
-            const auto t0 = std::chrono::steady_clock::now();
-            model.zero_grad();
-            double step_loss = 0.0;
-
-            for (int mb = 0; mb < cfg.n_microbatches; ++mb) {
-                corpus.batch_for_step(step,
-                                      mb,
-                                      cfg.micro_batch,
-                                      cfg.n_microbatches,
-                                      cfg.model.seq_len,
-                                      cfg.seed,
-                                      false,
-                                      h_x,
-                                      h_y);
-                step_loss += static_cast<double>(
-                    model.forward_backward(h_x, h_y, cfg.micro_batch, cfg.model.seq_len, grad_scale));
-            }
-            step_loss /= static_cast<double>(cfg.n_microbatches);
-
-            const float lr = cosine_lr(step, cfg.steps, cfg);
-            const float grad_norm = model.adamw_step(lr, cfg.weight_decay, cfg.grad_clip, step + 1);
-            CUDA_CHECK(cudaDeviceSynchronize());
-            const auto t1 = std::chrono::steady_clock::now();
-
-            const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-            const double tok_s = ms > 0.0 ? (static_cast<double>(tokens_per_step) / (ms / 1000.0)) : 0.0;
-
-            logger.log(axino::StepMetrics{
-                .step = step,
-                .optimizer_step = step + 1,
-                .loss = step_loss,
-                .grad = static_cast<double>(grad_norm),
-                .weight = 0.0,
-                .lr = static_cast<double>(lr),
-                .step_ms = ms,
-                .samples_per_s = tok_s,
-            });
-
-            if (step == 0 || (step + 1) % 10 == 0 || step + 1 == cfg.steps) {
-                std::printf("step=%4d/%d loss=%.4f ppl=%.2f grad_norm=%.4f lr=%.5f tok/s=%.0f ms=%.1f\n",
-                            step + 1,
-                            cfg.steps,
-                            step_loss,
-                            std::exp(std::min(20.0, step_loss)),
-                            grad_norm,
-                            lr,
-                            tok_s,
-                            ms);
+            const std::filesystem::path run_dir = std::filesystem::path("runs") / cfg.run_name;
+            const std::filesystem::path relic_dir = std::filesystem::path("relics") / cfg.run_name;
+            if (cfg.model.precision == axino::Precision::MXFP6) {
+                model.save_relic_mxfp6(relic_dir / "relic-0-PQ-mxfp6.bin", 0);
+            } else {
+                model.save_relic(relic_dir / "relic-0-PQ.bin", 0);
             }
 
-            if (cfg.eval_every > 0 && corpus.val_tokens() > static_cast<size_t>(cfg.model.seq_len + 1) &&
-                ((step + 1) % cfg.eval_every == 0 || step + 1 == cfg.steps)) {
-                double val_sum = 0.0;
-                for (int b = 0; b < cfg.val_batches; ++b) {
-                    corpus.batch_for_step(b,
-                                          0,
+            axino::JsonlLogger logger(run_dir);
+            const size_t mb_tokens =
+                static_cast<size_t>(cfg.micro_batch) * static_cast<size_t>(cfg.model.seq_len);
+            std::vector<uint32_t> h_x(mb_tokens);
+            std::vector<uint32_t> h_y(mb_tokens);
+            const float grad_scale = 1.0f / static_cast<float>(cfg.n_microbatches);
+
+            for (int step = 0; step < cfg.steps; ++step) {
+                const auto t0 = std::chrono::steady_clock::now();
+                model.zero_grad();
+                double step_loss = 0.0;
+
+                for (int mb = 0; mb < cfg.n_microbatches; ++mb) {
+                    corpus.batch_for_step(step,
+                                          mb,
                                           cfg.micro_batch,
                                           cfg.n_microbatches,
                                           cfg.model.seq_len,
                                           cfg.seed,
-                                          true,
+                                          false,
                                           h_x,
                                           h_y);
-                    val_sum += static_cast<double>(
-                        model.eval_loss(h_x, h_y, cfg.micro_batch, cfg.model.seq_len));
+                    step_loss += static_cast<double>(
+                        model.forward_backward(h_x, h_y, cfg.micro_batch, cfg.model.seq_len, grad_scale));
                 }
-                const double val_ce = val_sum / static_cast<double>(cfg.val_batches);
-                std::printf("  [val] step=%d val_ce=%.4f val_ppl=%.2f\n",
-                            step + 1,
-                            val_ce,
-                            std::exp(std::min(20.0, val_ce)));
-            }
-        }
+                step_loss /= static_cast<double>(cfg.n_microbatches);
 
-        const std::filesystem::path final_relic =
-            (cfg.model.precision == axino::Precision::MXFP6)
-                ? (relic_dir / "final-mxfp6.bin")
-                : (relic_dir / "final.bin");
-        if (cfg.model.precision == axino::Precision::MXFP6) {
-            model.save_relic_mxfp6(final_relic, static_cast<uint64_t>(cfg.steps));
+                const float lr = cosine_lr(step, cfg.steps, cfg);
+                const float grad_norm = model.adamw_step(lr, cfg.weight_decay, cfg.grad_clip, step + 1);
+                CUDA_CHECK(cudaDeviceSynchronize());
+                const auto t1 = std::chrono::steady_clock::now();
+
+                const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+                const double tok_s = ms > 0.0 ? (static_cast<double>(tokens_per_step) / (ms / 1000.0)) : 0.0;
+
+                logger.log(axino::StepMetrics{
+                    .step = step,
+                    .optimizer_step = step + 1,
+                    .loss = step_loss,
+                    .grad = static_cast<double>(grad_norm),
+                    .weight = 0.0,
+                    .lr = static_cast<double>(lr),
+                    .step_ms = ms,
+                    .samples_per_s = tok_s,
+                });
+
+                if (step == 0 || (step + 1) % 10 == 0 || step + 1 == cfg.steps) {
+                    std::printf("step=%4d/%d loss=%.4f ppl=%.2f grad_norm=%.4f lr=%.5f tok/s=%.0f ms=%.1f\n",
+                                step + 1,
+                                cfg.steps,
+                                step_loss,
+                                std::exp(std::min(20.0, step_loss)),
+                                grad_norm,
+                                lr,
+                                tok_s,
+                                ms);
+                }
+
+                if (cfg.eval_every > 0 && corpus.val_tokens() > static_cast<size_t>(cfg.model.seq_len + 1) &&
+                    ((step + 1) % cfg.eval_every == 0 || step + 1 == cfg.steps)) {
+                    double val_sum = 0.0;
+                    for (int b = 0; b < cfg.val_batches; ++b) {
+                        corpus.batch_for_step(b,
+                                              0,
+                                              cfg.micro_batch,
+                                              cfg.n_microbatches,
+                                              cfg.model.seq_len,
+                                              cfg.seed,
+                                              true,
+                                              h_x,
+                                              h_y);
+                        val_sum += static_cast<double>(
+                            model.eval_loss(h_x, h_y, cfg.micro_batch, cfg.model.seq_len));
+                    }
+                    const double val_ce = val_sum / static_cast<double>(cfg.val_batches);
+                    std::printf("  [val] step=%d val_ce=%.4f val_ppl=%.2f\n",
+                                step + 1,
+                                val_ce,
+                                std::exp(std::min(20.0, val_ce)));
+                }
+            }
+
+            const std::filesystem::path final_relic =
+                (cfg.model.precision == axino::Precision::MXFP6)
+                    ? (relic_dir / "final-mxfp6.bin")
+                    : (relic_dir / "final.bin");
+            if (cfg.model.precision == axino::Precision::MXFP6) {
+                model.save_relic_mxfp6(final_relic, static_cast<uint64_t>(cfg.steps));
+            } else {
+                model.save_relic(final_relic, static_cast<uint64_t>(cfg.steps));
+            }
+            const double relic_mb =
+                static_cast<double>(std::filesystem::file_size(final_relic)) / (1024.0 * 1024.0);
+            std::printf("done: metrics=%s relic=%s (%.2f MiB)\n",
+                        logger.path().string().c_str(),
+                        final_relic.string().c_str(),
+                        relic_mb);
         } else {
-            model.save_relic(final_relic, static_cast<uint64_t>(cfg.steps));
+            std::printf(
+                "model=axino-1m mode=cuda-infer precision=%s params=%zu vram=(total=%.1fMiB)\n",
+                axino::precision_name(cfg.model.precision),
+                model.parameter_count(),
+                total_mb);
         }
 
         if (cfg.sample_tokens > 0) {
+            const auto t0 = std::chrono::steady_clock::now();
             std::vector<uint32_t> prompt;
             if (dtype == axino::TokenDtype::Uint8) {
                 const std::string p = "The ";
@@ -283,7 +313,13 @@ int main(int argc, char** argv) {
                 prompt.push_back(1u);
             }
             const auto toks = model.sample(prompt, cfg.sample_tokens, 0.9f, 40, cfg.seed);
-            std::printf("--- haloscope sample (%d new tokens) ---\n", cfg.sample_tokens);
+            const auto t1 = std::chrono::steady_clock::now();
+            const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+            const double gen_tok_s = ms > 0.0 ? (static_cast<double>(cfg.sample_tokens) / (ms / 1000.0)) : 0.0;
+            std::printf("--- cuda haloscope (%d new tokens, %.1f tok/s, %.1f ms) ---\n",
+                        cfg.sample_tokens,
+                        gen_tok_s,
+                        ms);
             if (dtype == axino::TokenDtype::Uint8) {
                 for (uint32_t tok : toks) {
                     const char c = (tok >= 32 && tok < 127) || tok == '\n' ? static_cast<char>(tok) : '.';
@@ -297,13 +333,6 @@ int main(int argc, char** argv) {
                 std::printf("...\n");
             }
         }
-
-        const double relic_mb =
-            static_cast<double>(std::filesystem::file_size(final_relic)) / (1024.0 * 1024.0);
-        std::printf("done: metrics=%s relic=%s (%.2f MiB)\n",
-                    logger.path().string().c_str(),
-                    final_relic.string().c_str(),
-                    relic_mb);
         return 0;
     } catch (const std::exception& ex) {
         std::fprintf(stderr, "fatal: %s\n", ex.what());

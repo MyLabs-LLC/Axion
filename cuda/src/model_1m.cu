@@ -1588,6 +1588,23 @@ uint64_t Model1M::load_relic_mxfp6(const std::filesystem::path& path) {
     return hdr.step;
 }
 
+uint64_t Model1M::load_relic_auto(const std::filesystem::path& path) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) {
+        throw std::runtime_error("failed to open relic: " + path.string());
+    }
+    char magic[8]{};
+    in.read(magic, sizeof(magic));
+    in.close();
+    if (std::memcmp(magic, "AXINO6M", 8) == 0) {
+        return load_relic_mxfp6(path);
+    }
+    if (std::memcmp(magic, "AXINO1M", 8) == 0) {
+        return load_relic(path);
+    }
+    throw std::runtime_error("unrecognized Axino-1M relic magic: " + path.string());
+}
+
 std::vector<float> Model1M::copy_params_to_host() const {
     std::vector<float> out(layout_.total);
     CUDA_CHECK(cudaMemcpy(out.data(), d_params_, layout_.total * sizeof(float), cudaMemcpyDeviceToHost));

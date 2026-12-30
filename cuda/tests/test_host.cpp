@@ -161,6 +161,29 @@ void test_mmap_token_source_uint16_and_uint8() {
     std::filesystem::remove_all(tmp_dir);
 }
 
+void test_metal_erf_formula_accuracy() {
+    // Verify Abramowitz & Stegun 7.1.26 rational erf used in metal/axino.metal matches std::erff.
+    auto erf_exact = [](float x) -> float {
+        const float sign = x < 0.0f ? -1.0f : 1.0f;
+        const float ax = std::fabs(x);
+        const float t = 1.0f / (1.0f + 0.3275911f * ax);
+        const float poly =
+            (((((1.061405429f * t - 1.453152027f) * t) + 1.421413741f) * t - 0.284496736f) * t +
+             0.254829592f) *
+            t;
+        return sign * (1.0f - poly * std::exp(-ax * ax));
+    };
+    double max_err = 0.0;
+    for (int i = -6000; i <= 6000; ++i) {
+        const float x = static_cast<float>(i) * 0.001f;
+        const double err = std::fabs(static_cast<double>(erf_exact(x)) - static_cast<double>(std::erff(x)));
+        if (err > max_err) {
+            max_err = err;
+        }
+    }
+    expect(max_err < 5e-7, "Metal erf_exact polynomial must match std::erff within 5e-7 (FP32 precision)");
+}
+
 }  // namespace
 
 int main() {
@@ -169,6 +192,7 @@ int main() {
         test_relic_roundtrip_and_corruption();
         test_metrics_and_big_rip_guard();
         test_mmap_token_source_uint16_and_uint8();
+        test_metal_erf_formula_accuracy();
         std::printf("ALL AXINO C++20 HOST TESTS PASSED\n");
         return 0;
     } catch (const std::exception& ex) {

@@ -158,6 +158,7 @@ class Model1M {
     // Atomic bit-packed OCP MXFP6 (E2M3) relic save/load (AXINO6M magic header, ~5x smaller).
     void save_relic_mxfp6(const std::filesystem::path& path, uint64_t step) const;
     uint64_t load_relic_mxfp6(const std::filesystem::path& path);
+    uint64_t load_relic_auto(const std::filesystem::path& path);
 
     [[nodiscard]] std::vector<float> copy_params_to_host() const;
     [[nodiscard]] std::vector<float> copy_grads_to_host() const;
