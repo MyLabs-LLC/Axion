@@ -238,7 +238,8 @@ uv run --extra export scripts/export_hf.py \
   - **Apple Silicon GPU (`cuda/metal/axino.metal`, `cuda/metal/axino_metal.mm`, `build/axino-infer-apple`):** Pure Objective-C++20 + Metal Shading Language runtime with `simd_sum` 4-row-per-threadgroup fused MXFP6 `E2M3` GEMV and unified-memory on-GPU KV cache.
   - **Intel x86-64 Linux CPU (`cuda/include/infer_intel_cpu.hpp`, `cuda/infer/infer_intel_cpu.cpp`, `build/axino-infer-intel-cpu`):** Explicit `<immintrin.h>` AVX2 + FMA3 (`-mavx2 -mfma -mf16c -fopenmp`) fused MXFP6 `E2M3` GEMV (L1-resident 256-byte LUT + factored `E8M0` scale) + L3-resident KV cache.
 - **CPU Trainer / Fallback (`cuda/include/cpu_models.hpp`, `cuda/src/{cpu_models,axino_cpu}.cpp`, `build/axino-cpu`):** Pure C++20 OpenMP + 4×4 register-tiled CPU trainer for all 3 rungs (`1p`, `bigram`, `1m`).
-- **Tests (`cuda/tests/`):** `test_host.cpp`, `test_cpu.cpp`, `test_1p.cu`, `test_bigram.cu`, `test_1m.cu`, `test_fp6.cu`, and `test_infer.cu` (verifies 3-target export + `< 1e-4` logit parity and identical token generation across CUDA KV-cache, Intel AVX2+FMA3 KV-cache, and full-sequence reference).
+- **Standard Candles Benchmark & `1M → 128M` Scaling Regression (`cuda/bench/axino_bench.cpp`, `cuda/include/{standard_candles,tokenizer_vocab}.hpp`, `cuda/SCALING_LADDER.md`, `cuda/scripts/run_scaling_ladder.sh`):** Pure C++20 zero-dependency benchmark (`build/axino-bench`) scoring every trained `*-intel-cpu.axino` on held-out FineWeb-Edu `val_ce`/`val_ppl`, 32 fixed minimal-pair Standard Candles, Intel AVX2+FMA3 CPU decode/prefill `tok/s`, TTFT, RAM, and composite CPU Pareto score across `1M → 128M` rungs and shallow/balanced/deep layer sweeps.
+- **Tests (`cuda/tests/`):** `test_host.cpp`, `test_bench.cpp`, `test_cpu.cpp`, `test_1p.cu`, `test_bigram.cu`, `test_1m.cu`, `test_fp6.cu`, and `test_infer.cu` (8 test suites total).
 
 ### Build, Run & Test Commands (`cuda/`)
 
@@ -247,7 +248,8 @@ make -C cuda                 # Linux: compile CUDA + Intel CPU binaries | macOS:
 make -C cuda infer           # compile optimized inference binaries for current OS
 make -C cuda intel-cpu       # compile Intel x86-64 Linux AVX2+FMA3 inference binary
 make -C cuda metal           # macOS only: compile Apple Silicon Metal inference binary (build/axino-infer-apple)
-make -C cuda test            # run all 7 test suites (host + cpu + 1p + bigram + 1m + mxfp6 + 3-target infer)
+make -C cuda bench           # compile Standard Candles CPU benchmark (build/axino-bench)
+make -C cuda test            # run all 8 test suites (host + bench + cpu + 1p + bigram + 1m + mxfp6 + 3-target infer)
 make -C cuda test-cpu        # run CPU-only test suites (host + cpu, no GPU required)
 make -C cuda run             # 100-step axino-1p GPU smoke
 make -C cuda run-bigram      # 50-step axino-bigram synthetic GPU smoke

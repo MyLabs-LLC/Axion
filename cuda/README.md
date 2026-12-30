@@ -13,6 +13,7 @@
 | **Apple GPU Inference** | `build/axino-infer-apple` | `*-apple.axino` (`AXINO6M`) | Dedicated Apple Silicon Metal runtime (`metal/axino.metal` + `metal/axino_metal.mm`): `simd_sum` 4-row-per-threadgroup fused MXFP6 `E2M3` GEMV + unified-memory KV cache |
 | **Intel Linux CPU Inference** | `build/axino-infer-intel-cpu` | `*-intel-cpu.axino` (`AXINO6M`) | Dedicated Intel x86-64 Linux runtime (`-mavx2 -mfma -fopenmp`): explicit `<immintrin.h>` AVX2+FMA3 fused MXFP6 `E2M3` GEMV (L1 LUT + factored `E8M0` scale) + L3-resident KV cache |
 | **CPU Trainer / Fallback** | `build/axino-cpu` | All 3 rungs (`1p`, `bigram`, `1m`) | Pure C++20 (`g++`/`clang++`, zero CUDA required) OpenMP + 4×4 register-tiled GEMM CPU trainer & fallback sampler |
+| **Standard Candles Bench** | `build/axino-bench` | Any `*-intel-cpu.axino` | Fixed 32-item zero-shot benchmark + held-out FineWeb-Edu `val_ce`/`val_ppl` + Intel CPU AVX2+FMA3 decode/prefill `tok/s`, TTFT, RAM, and Pareto score (`cuda/SCALING_LADDER.md`) |
 
 ## Layout
 
@@ -65,7 +66,8 @@ make -C cuda                 # Linux: CUDA + Intel CPU binaries | macOS: Apple M
 make -C cuda infer           # build optimized inference binaries for current OS
 make -C cuda intel-cpu       # build Intel x86-64 Linux AVX2+FMA3 inference binary (build/axino-infer-intel-cpu)
 make -C cuda metal           # macOS only: build Apple Silicon Metal binary (build/axino-infer-apple)
-make -C cuda test            # run all 7 test suites (host + cpu + 1p + bigram + 1m + mxfp6 + 3-target infer)
+make -C cuda bench           # build Standard Candles CPU benchmark (build/axino-bench)
+make -C cuda test            # run all 8 test suites (host + bench + cpu + 1p + bigram + 1m + mxfp6 + 3-target infer)
 make -C cuda test-cpu        # run CPU-only test suites (host + cpu, no GPU required)
 make -C cuda run             # 100-step axino-1p GPU smoke
 make -C cuda run-bigram      # 50-step axino-bigram synthetic GPU smoke
@@ -110,6 +112,10 @@ Then run any Axino rung directly on the FineWeb-Edu memmap (zero Python during t
 ```
 
 For raw UTF-8 byte-level files (zero tokenizer required), pass `--dtype uint8 --vocab-size 256` to any of the three binaries.
+
+## `1M → 128M` Model Scaling Regression (`release/0.0.2`)
+
+See [SCALING_LADDER.md](SCALING_LADDER.md) for the complete `1M → 2M → 4M → 8M → 16M → 32M → 64M → 128M` FineWeb-Edu training commands, Chinchilla (`20×`) vs CPU-Optimal Overtrain (`50×`) token budgets, layer-depth sweep matrix, and Standard Candles CPU benchmark runner (`cuda/scripts/run_scaling_ladder.sh`).
 
 ## Train on CUDA → Auto-Export & Run 3 Optimized Inference Targets
 

@@ -25,7 +25,9 @@ CPU_BIN := $(BUILD_DIR)/axino-cpu
 INFER_CUDA_BIN := $(BUILD_DIR)/axino-infer-cuda
 INFER_INTEL_BIN := $(BUILD_DIR)/axino-infer-intel-cpu
 INFER_APPLE_BIN := $(BUILD_DIR)/axino-infer-apple
+BENCH_BIN := $(BUILD_DIR)/axino-bench
 TEST_HOST_BIN := $(BUILD_DIR)/test_axino_host
+TEST_BENCH_BIN := $(BUILD_DIR)/test_axino_bench
 TEST_CPU_BIN := $(BUILD_DIR)/test_axino_cpu
 TEST_1P_BIN := $(BUILD_DIR)/test_axino_1p
 TEST_BIGRAM_BIN := $(BUILD_DIR)/test_axino_bigram
@@ -33,17 +35,19 @@ TEST_1M_BIN := $(BUILD_DIR)/test_axino_1m
 TEST_FP6_BIN := $(BUILD_DIR)/test_axino_fp6
 TEST_INFER_BIN := $(BUILD_DIR)/test_axino_infer
 
-.PHONY: all cpu intel-cpu metal infer run run-bigram run-1m run-cpu test test-cpu check-host check-nvcc check-darwin clean
+.PHONY: all cpu intel-cpu metal infer bench run run-bigram run-1m run-cpu test test-cpu check-host check-nvcc check-darwin clean
 
 ifeq ($(UNAME_S),Darwin)
-all: $(INFER_APPLE_BIN) $(CPU_BIN)
+all: $(INFER_APPLE_BIN) $(CPU_BIN) $(BENCH_BIN)
 else
-all: $(TRAIN_1P_BIN) $(TRAIN_BIGRAM_BIN) $(TRAIN_1M_BIN) $(CPU_BIN) $(INFER_CUDA_BIN) $(INFER_INTEL_BIN)
+all: $(TRAIN_1P_BIN) $(TRAIN_BIGRAM_BIN) $(TRAIN_1M_BIN) $(CPU_BIN) $(INFER_CUDA_BIN) $(INFER_INTEL_BIN) $(BENCH_BIN)
 endif
 
-cpu: $(CPU_BIN) $(INFER_INTEL_BIN)
+cpu: $(CPU_BIN) $(INFER_INTEL_BIN) $(BENCH_BIN)
 
 intel-cpu: $(INFER_INTEL_BIN)
+
+bench: $(BENCH_BIN)
 
 metal: $(INFER_APPLE_BIN)
 
@@ -90,8 +94,14 @@ $(INFER_INTEL_BIN): infer/infer_intel_cpu.cpp include/infer_intel_cpu.hpp includ
 $(INFER_APPLE_BIN): metal/axino_metal.mm metal/axino.metal include/export_targets.hpp include/fp6.cuh | check-darwin $(BUILD_DIR)
 	clang++ $(METAL_FLAGS) metal/axino_metal.mm -o $@
 
+$(BENCH_BIN): bench/axino_bench.cpp include/infer_intel_cpu.hpp include/standard_candles.hpp include/tokenizer_vocab.hpp include/data.hpp include/export_targets.hpp include/fp6.cuh | $(BUILD_DIR)
+	$(CXX) $(INTEL_CPU_FLAGS) bench/axino_bench.cpp -o $@
+
 $(TEST_HOST_BIN): tests/test_host.cpp include/config.hpp include/data.hpp include/metrics.hpp include/relic.hpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) tests/test_host.cpp -o $@
+
+$(TEST_BENCH_BIN): tests/test_bench.cpp include/standard_candles.hpp include/tokenizer_vocab.hpp | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) tests/test_bench.cpp -o $@
 
 $(TEST_CPU_BIN): tests/test_cpu.cpp src/cpu_models.cpp include/cpu_models.hpp include/fp6.cuh include/relic.hpp | $(BUILD_DIR)
 	$(CXX) $(CPU_OPTFLAGS) tests/test_cpu.cpp src/cpu_models.cpp -o $@
@@ -123,15 +133,17 @@ run-1m: $(TRAIN_1M_BIN)
 run-cpu: $(CPU_BIN)
 	./$(CPU_BIN) --model 1m --precision fp6 --allow-synthetic --steps 10 --micro-batch 2 --n-microbatches 2 --seq-len 128 --sample-tokens 32
 
-test-cpu: $(TEST_HOST_BIN) $(TEST_CPU_BIN)
+test-cpu: $(TEST_HOST_BIN) $(TEST_BENCH_BIN) $(TEST_CPU_BIN)
 	./$(TEST_HOST_BIN)
+	./$(TEST_BENCH_BIN)
 	./$(TEST_CPU_BIN)
 
 ifeq ($(UNAME_S),Darwin)
-test: test-cpu $(INFER_APPLE_BIN)
+test: test-cpu $(INFER_APPLE_BIN) $(BENCH_BIN)
 else
-test: $(TEST_HOST_BIN) $(TEST_CPU_BIN) $(TEST_1P_BIN) $(TEST_BIGRAM_BIN) $(TEST_1M_BIN) $(TEST_FP6_BIN) $(TEST_INFER_BIN)
+test: $(TEST_HOST_BIN) $(TEST_BENCH_BIN) $(TEST_CPU_BIN) $(TEST_1P_BIN) $(TEST_BIGRAM_BIN) $(TEST_1M_BIN) $(TEST_FP6_BIN) $(TEST_INFER_BIN)
 	./$(TEST_HOST_BIN)
+	./$(TEST_BENCH_BIN)
 	./$(TEST_CPU_BIN)
 	./$(TEST_1P_BIN)
 	./$(TEST_BIGRAM_BIN)
