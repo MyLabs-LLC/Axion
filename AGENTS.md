@@ -1,36 +1,270 @@
-# Repository Guidelines
+# AGENTS.md — Axion Repository Guide for Coding Agents
 
-## Project Structure
+> Authoritative architectural, operational, and contract summary for AI coding agents working in this repository. Keep this file aligned with implemented code (not aspirational design docs).
 
-- `src/axion/` contains the Python package, model stages, data loading, distributed pipeline, metrics, and configuration code.
-- `scripts/` contains operational tools for data preparation, training launches, evaluation, checkpoint merging, and node synchronization.
-- `configs/` contains YAML configurations for model sizes and training runs.
-- `tests/` contains the pytest suite. Generated datasets, checkpoints, experiment logs, and MLflow state belong in local `data/`, `relics/`, `experiments/`, `runs/`, or `mlruns/` directories.
+---
 
-## Build, Test, and Development Commands
+## 1. Project Overview
 
-Use the repository-managed environment through `uv`:
+**Axion** is a pure-PyTorch distributed language-model pretraining scaffold for consumer GPUs (`RTX 3090 24 GB`, Ampere `sm_86`, 8 CPU cores, 32 GB RAM per node) connected over slow commodity links (1 GbE LAN today, WAN in planned milestones).
 
-```bash
-uv sync                 # install or update declared dependencies
-uv run pytest -q        # run the test suite
-uv run python -m py_compile scripts/*.py src/axion/*.py
+- **Current production target:** `configs/axion_1b.yaml` — a **1.275B-parameter**, **32K-context** decoder-only transformer (`macho-1b-finewebedu-20b`, 20B FineWeb-Edu tokens, 305,176 steps) split across 3 pipeline stages on `Subhalo-0` (`oblivion`, `oblivion1`, `oblivion2`), supervised by `systemd/axion-1b-pretrain.service`.
+- **Previous scale target:** `configs/axion_250m.yaml` — 234.9M parameters trained on 5B FineWeb-Edu tokens.
+- **No heavy distributed frameworks:** Uses pure `torch` + `torch.distributed` (NCCL P2P + Gloo control). Do not introduce DeepSpeed, Megatron, FairScale, Accelerate, `torch.distributed.rpc`, or Ray without explicit user approval.
+
+### Implemented vs. Planned (Read Before Trusting Design Docs)
+
+Several markdown documents (`CLAUDE.md`, `3B-Model.md`, `3B-8Node-WAN-Design.md`, `PII-Industry-Tiny-Model.md`) describe future milestones or proposals. Do not assume planned modules exist:
+
+| Area | Implemented Today | Planned / Design Docs Only |
+|---|---|---|
+| **Model family** | Dense decoder (`src/axion/model.py`, `src/axion/hf/`) at 1M / 25M / 250M / 1.275B | 3B 46-layer decoder (`3B-8Node-WAN-Design.md`); tiny bidirectional CPU PII/NAICS encoder `src/axion_pii/` (`PII-Industry-Tiny-Model.md`) |
+| **Pipeline parallelism** | Hard-coded **3-stage GPipe** (all-forward, then reverse all-backward) in `src/axion/train_pipeline.py` & `src/axion/stages.py` | 1F1B (`schedule.py` / `Schedule1F1B`), 8-stage heterogeneous layer maps (`[5,6,6,6,6,6,6,5]`) |
+| **WAN / Transport** | Blocking per-tensor P2P (`src/axion/dark_photon.py`) over 1 GbE LAN | DiLoCo / Lensing (`lensing.py`), WireGuard mesh, 8-bit boundary activation/grad compression, `netem.sh` |
+| **Data loading** | Full `uint16` `.bin` memmap validated on **all 3 ranks** (`src/axion/data.py`) | Endpoint-only corpus storage (stages 0 & 7) with sample descriptors for middle stages |
+| **Checkpointing** | Per-rank local `stage{r}-step{s:08d}.pt` with local pruning + `newest_common_checkpoint()` intersection | Two-phase globally committed atomic manifest across 8 stages + throttled off-node backups |
+| **Export & eval** | 3-stage `merge_ckpt.py`, `evaluate_relic.py`, `evaluate_benchmarks.py` (`lm-eval`), `haloscope.py`, HF SafeTensors + custom code export (`export_hf.py`, `publish_hf_checkpoint.sh`) | 8-stage export; ONNX FP32/INT8 CPU export for `axion_pii`; Petals-style serving (`the Portal`) |
+
+### Dark-Sector Naming Policy
+
+Physics terms appear in prose, milestones, logs, and operational scripts; **core ML files in `src/axion/` keep plain, greppable names** (flavor never beats clarity):
+
+- **Axion**: the model (`axion-1m`, `axion-25m`, `axion-250m`, `axion-1b`).
+- **Subhalo (`Subhalo-0`)**: a 3-node LAN cluster holding one pipeline-sharded replica (`scripts/sync_subhalo.sh`).
+- **macho (`macho0`..`macho2`)**: individual GPU node (`oblivion`, `oblivion1`, `oblivion2`).
+- **dark photon**: P2P transport wrapper (`src/axion/dark_photon.py`).
+- **relic**: checkpoint (`relics/`); `relic-0-PQ` is the untrained initialized state.
+- **misalignment**: weight initialization (`misalignment_init` in `src/axion/model.py`).
+- **haloscope**: autoregressive checkpoint sampler (`scripts/haloscope.py`).
+- **rotation curve**: metrics summary script (`scripts/rotation_curve.py`).
+- **Big Rip**: divergence guard in `src/axion/metrics.py` (halts on NaN/Inf or >3× trailing median loss).
+- **the CMB**: tokenized FineWeb-Edu `uint16` corpus in `data/`.
+- **Lensing / Lens / Hubble tension / Bullet Cluster / the Portal / Quintessence**: planned WAN DiLoCo, chaos, serving, and MoE milestones (see `CLAUDE.md`).
+
+---
+
+## 2. Repository Structure
+
+```text
+src/axion/
+  config.py            # Frozen dataclasses (ModelConfig, TrainConfig, DataConfig, AxionConfig) + load_config()
+  model.py             # RMSNorm, interleaved RotaryEmbedding, fused-QKV MHA, GELU MLP, AxionModel, misalignment_init
+  stages.py            # layer_range() + 3-stage StageModule (rank 0: embed+L, rank 1: L, rank 2: L+norm+head+loss)
+  params.py            # Exact analytical param counts (total, per-layer, per-stage)
+  data.py              # TokenSource (uint16 memmap + strict metadata/SHA256 validation) + stateless batch_for_step()
+  dark_photon.py       # P2P send()/recv() via batch_isend_irecv + TransferStats byte/ms accounting
+  train_single.py      # Minimal single-device FP32 baseline trainer (no resume/eval/bf16)
+  train_pipeline.py    # 3-rank torchrun GPipe trainer (BF16 autocast, AdamW, warmup+cosine, global clip, checkpoints)
+  checkpoints.py       # stage{r}-step{s:08d}.pt filename parsing + newest_common_checkpoint() intersection
+  metrics.py           # JsonlLogger (+ Big Rip guard), read_metrics(), truncate_metrics_after_step()
+  utils.py             # set_seed(), local_rank(), default_device()
+  hf/
+    configuration_axion.py  # HF PretrainedConfig (model_type="axion", Transformers 4 & 5 compatible)
+    modeling_axion.py       # HF AxionModel & AxionForCausalLM (DynamicCache, SDPA/eager, interleaved RoPE)
+
+configs/               # 7 YAML training/smoke configs (1m, 25m, 250m, 250m_smoke, 1b_week, 1b, 1b_smoke)
+cuda/                  # Pure C++20 + CUDA track (no Python/PyTorch), starting with 1-parameter Model1P
+scripts/               # Operational CLI tools & shell scripts (data, sync, launch, supervise, eval, export)
+systemd/               # User unit systemd/axion-1b-pretrain.service for resilient 1B pretraining
+tests/                 # 9 CPU-only pytest files (22 tests) covering contracts, params, HF parity, and supervision
 ```
 
-For a local smoke run, use the smallest config and a short step count. Three-node training is launched with `scripts/launch_m1.sh`; inspect the selected config before starting GPU work.
+**Gitignored local runtime directories (never commit):** `data/`, `relics/`, `runs/`, `experiments/`, `reports/`, `hf_export/`, `mlruns/`, `mlartifacts/`, `mlflow.db`, `cuda/build/`, `*.pt`, `*.safetensors`, `*.bin`, `*.sqlite`.
 
-## Coding Style & Naming
+---
 
-Use Python 3.12-compatible code, four-space indentation, type annotations, and concise comments only where behavior is non-obvious. Follow `snake_case` for functions and variables, `PascalCase` for classes, and descriptive lowercase names for configs and run directories. Prefer existing helpers and PyTorch/distributed patterns over new abstractions.
+## 3. Model Architecture & Config Reference
 
-## Testing Guidelines
+### Exact Architecture (`src/axion/model.py` & `src/axion/hf/modeling_axion.py`)
 
-Tests use pytest and are organized by module, for example `tests/test_data.py` and `tests/test_model.py`. Name tests `test_<behavior>`. Add focused regression coverage for data contracts, checkpoint recovery, distributed coordination, and metric changes. Run `uv run pytest -q` before committing.
+Do **not** assume Llama/GQA/SwiGLU defaults when modifying models, parameter formulas, or export code:
 
-## Commits and Pull Requests
+- **Norm:** Pre-norm `RMSNorm` (`eps=1e-6`), computed in activation dtype (no explicit FP32 upcast).
+- **Attention (`CausalSelfAttention`):** Standard **MHA** (`n_kv_heads == n_heads`, **not GQA**), **no QK-norm**, bias-free fused `qkv = Linear(d, 3*d)` and `proj = Linear(d, d)`, `F.scaled_dot_product_attention(..., is_causal=True)`.
+- **RoPE (`RotaryEmbedding`):** **Interleaved even/odd pairing** (`x[..., 0::2]`, `x[..., 1::2]`), **not** half-split `rotate_half`. Training precomputes non-persistent FP32 `cos`/`sin` buffers of length `seq_len`; HF `AxionRotaryEmbedding` computes them dynamically from `position_ids` for KV caching.
+- **MLP:** 2-layer bias-free **GELU** (`F.gelu` exact erf): `fc: d -> d_ff`, `proj: d_ff -> d` (**not SwiGLU**).
+- **Embeddings:** Untied `embed` and `lm_head` across all configs (`tie_embeddings: false`).
+- **Activation Checkpointing:** Per-`TransformerBlock` via `torch.utils.checkpoint.checkpoint(..., use_reentrant=False)` when `cfg.activation_checkpointing and self.training`.
+- **Init (`misalignment_init`):** `N(0, 0.02)` for all `Linear`/`Embedding`; square `Linear` layers (`in_features == out_features`) rescaled to `N(0, 0.02 / sqrt(2 * n_layers))`. Note: this scales `attn.proj`, not `mlp.proj` (when `d_ff != d_model`).
+- **Loss shift convention:** Training `AxionModel` / `StageModule.loss` expect **pre-shifted** `labels`; HF `AxionForCausalLM` shifts internally via `self.loss_function`.
 
-Use short, imperative commit subjects such as `Fix corpus resume validation` or `Add 250M training config`. Keep commits focused. Pull requests should explain the change, list verification commands, identify configuration or dataset assumptions, and include relevant MLflow run names or metric artifacts for training changes. Never commit datasets, checkpoints, secrets, local databases, or generated logs.
+### Config Matrix (`configs/`)
 
-## Distributed Training and Configuration
+All configs use `optimizer: adamw`, `betas: [0.9, 0.95]`, `lr_schedule: cosine`, `weight_decay: 0.1`, `grad_clip: 1.0`, `precision: bf16`, `tie_embeddings: false`, `seed: 1337`.
 
-Treat `oblivion`, `oblivion1`, and `oblivion2` as separate slow-link nodes. Validate corpus metadata and tokenizer compatibility before synchronizing data. Record architecture, token counts, validation scores, and communication metrics for every substantial run. Keep model and data paths configurable; do not hard-code machine-local paths in library code.
+| Config | Total Params | Shape (`V / d / L / H / d_ff`) | `seq_len` / `rope_theta` / `act_ckpt` | 3-Stage Layers | Batch (`mb × nm = tok/step`) | Purpose |
+|---|---|---|---|---|---|---|
+| `axion_1m.yaml` | 2,229,888 | `4096 / 128 / 6 / 4 / 512` | `512 / 10000 / false` | `0-1, 2-3, 4-5` | `8 × 16 = 65,536` | Fast M1 smoke & default CLI config |
+| `axion_25m.yaml` | 29,368,832 | `4096 / 512 / 8 / 8 / 2048` | `512 / 10000 / false` | `0-2, 3-5, 6-7` | `2 × 8 = 8,192` | `run_experiments.py` 25M sweep base |
+| `axion_250m.yaml` | 234,914,816 | `16384 / 1024 / 16 / 16 / 4096` | `1024 / 10000 / false` | `0-5, 6-10, 11-15` | `2 × 4 = 8,192` | 5B-token pretrain (`5B` train + `10M` val) |
+| `axion_250m_smoke.yaml` | 234,914,816 | Same as `250m` | `1024 / 10000 / false` | `0-5, 6-10, 11-15` | `2 × 4 = 8,192` | 1-step synthetic smoke (`allow_synthetic: true`) |
+| `axion_1b_week.yaml` | 1,224,837,120 | `4096 / 2048 / 24 / 16 / 8192` | `512 / 10000 / false` | `0-7, 8-15, 16-23` | `1 × 2 = 1,024` | Legacy 586M-token 1B week config |
+| `axion_1b.yaml` | 1,275,168,768 | `16384 / 2048 / 24 / 16 / 8192` | `32768 / 500000 / true` | `0-7, 8-15, 16-23` | `1 × 2 = 65,536` | Active production 20B-token 32K pretrain |
+| `axion_1b_smoke.yaml` | 1,275,168,768 | Same as `1b` | `32768 / 500000 / true` | `0-7, 8-15, 16-23` | `1 × 2 = 65,536` | 1-step synthetic 32K VRAM smoke (`allow_synthetic: true`) |
+
+**Config gotchas (`src/axion/config.py`):** `optimizer` and `lr_schedule` are declarative only (trainers hardcode `AdamW`; `train_pipeline.py` always uses linear warmup + cosine decay; `train_single.py` uses constant `lr` and FP32). `total_tokens` does not auto-set `--steps` inside trainers (`run_week_training.py` computes `ceil(token_target / tokens_per_step)`).
+
+---
+
+## 4. Core Operational Contracts
+
+### Data & Tokenizer (`src/axion/data.py`, `scripts/train_tokenizer.py`, `scripts/prepare_data.py`)
+- Corpora are flat `np.uint16` memmaps (`vocab_size <= 65,536`), with training tokens in `[0, train_tokens)` and held-out validation tokens strictly at the tail `[train_tokens, train_tokens + val_tokens)`.
+- `DataConfig.allow_synthetic` defaults to `False`; missing `.bin` files hard-fail unless explicitly enabled (e.g., smoke configs / unit tests).
+- When `meta_path` is configured, `TokenSource` strictly enforces exact token count, `source == "HuggingFaceFW/fineweb-edu"`, `config == normalize_dataset_prefix(dataset_prefix).strip("/").replace("/", "-")`, `dtype == "uint16"`, `tokenizer_vocab_size == model.vocab_size`, and (when `tokenizer_path` is set) exact `tokenizer_sha256`.
+- `batch_for_step()` is stateless and closed-form from `(step, microbatch, micro_batch, n_microbatches, seq_len, seed, split_tokens)`. Changing batch/seq/seed/corpus size changes the resumed token stream.
+- `prepare_data.py --resume` replays the FineWeb-Edu stream from token 0 and verifies exact prefix equality (`np.array_equal`) up to the chunk-aligned resume point before appending.
+
+### Distributed Pipeline & Comms (`src/axion/train_pipeline.py`, `src/axion/dark_photon.py`)
+- Hard-coded to `world == 3` (`stage_01_group = [0, 1]`, `stage_12_group = [1, 2]`, plus a dedicated Gloo `control_group` when using NCCL).
+- **NCCL deadlock guard:** `dist.barrier(group=control_group)` between `pipeline_train_step` (P2P) and `global_clip_grad_norm` (NCCL `all_reduce`) is load-bearing — do not remove it.
+- All inter-stage sends/recvs must go through `dark_photon.{send,recv}` (fixed tag bases: `ACT_BASE=1000`, `GRAD_BASE=2000`, `EVAL_ACT_BASE=3000`; auto-stages CUDA tensors to CPU if using Gloo).
+- **LR warmup indexing:** `learning_rate(step, total_steps, cfg)` is 0-indexed and returns `lr * (step + 1) / warmup_steps` for `step < warmup_steps` (never 0 at step 0). `total_steps` comes from `--steps`, so keep `--steps` consistent across resumes.
+
+### Checkpointing, Supervision & Lock Semantics
+- Periodic checkpoints save atomically (`.tmp` → `.replace()`) as `relics/<run>/stage{rank}-step{step:08d}.pt` containing model, optimizer, and CPU/CUDA RNG states.
+- `scripts/run_week_training.py --resume-training` discovers checkpoints across all 3 hosts and resumes from `newest_common_checkpoint()` (`src/axion/checkpoints.py`); rank 0 calls `truncate_metrics_after_step()` before appending to `runs/<run>/metrics.jsonl`.
+- **Exit code `75` lock contract:** `scripts/launch_m1.sh` holds a non-blocking `flock -n` on `runs/<run>/.launch.lock` and exits `75` if already running; `run_week_training.py` treats `75` as `already_running` and exits `0`; `systemd/axion-1b-pretrain.service` sets `RestartPreventExitStatus=75`. Never alter exit code `75`.
+- **Supervisor adoption contract (`scripts/supervise_existing_training.sh`):** Adopts live runs via `pgrep -f "axion\.train_pipeline.*--run-name[[:space:]]+${RUN_NAME}"` and checks completion from the last line of `metrics.jsonl` using `sed -nE 's/.*"optimizer_step": ([0-9]+).*/\1/p'`. Preserve both the CLI argument pattern and JSON spacing (`"optimizer_step": N`).
+
+### Hugging Face Export (`src/axion/hf/`, `scripts/export_hf.py`, `scripts/publish_hf_checkpoint.sh`)
+- Weight mapping from training `AxionModel` → HF `AxionForCausalLM`:
+  - `embed.weight` → `model.embed_tokens.weight`, `norm.weight` → `model.norm.weight`, `lm_head.weight` → `lm_head.weight`
+  - `layers.{i}.attn_norm.weight` → `model.layers.{i}.input_layernorm.weight`
+  - `layers.{i}.attn.qkv.weight` → `model.layers.{i}.self_attn.qkv_proj.weight`
+  - `layers.{i}.attn.proj.weight` → `model.layers.{i}.self_attn.o_proj.weight`
+  - `layers.{i}.mlp_norm.weight` → `model.layers.{i}.post_attention_layernorm.weight`
+  - `layers.{i}.mlp.fc.weight` → `model.layers.{i}.mlp.up_proj.weight`
+  - `layers.{i}.mlp.proj.weight` → `model.layers.{i}.mlp.down_proj.weight`
+  - For 24 layers untied, total expected tensors = **147** (`24 * 6 + 3`).
+- `scripts/export_hf.py` strictly asserts the 16K SentencePiece tokenizer contract (`vocab_size=16384, bos_id=-1, eos_id=0, unk_id=1, pad_id=-1`), exports 3 sharded SafeTensors + custom HF modeling files (`trust_remote_code=True` required), and writes `axion_export_manifest.json` atomically as the completion sentinel checked by `publish_hf_checkpoint.sh`.
+- Preserve **Transformers 4 & 5 dual compatibility** in `src/axion/hf/` (`self.use_cache = use_cache` after `super().__init__` in `configuration_axion.py`, `_MASK_ARGUMENTS` signature inspection in `modeling_axion.py`).
+
+---
+
+## 5. Critical Gotchas & Known Issues (Check Before Changing Code)
+
+1. **Protect Active 1B Pretraining:** `macho-1b-finewebedu-20b` may be running under `systemd` across `oblivion`/`oblivion1`/`oblivion2`. Never modify its live config, checkpoints, corpus, or running processes unless explicitly asked.
+2. **Known Gradient Multi-Scaling Bug (`src/axion/train_pipeline.py:128-156`):** In `pipeline_train_step`, rank 2 divides loss by `n_microbatches` (`1/M`), then rank 1 divides incoming grad by `n_microbatches` again (`1/M²`), and rank 0 divides a third time (`1/M³`). This is documented in `3B-8Node-WAN-Design.md` — **do not silently change it mid-run** on the live 1B job, and **do not copy it** into any new trainer.
+3. **Unsynchronized Local Checkpoint Pruning (`src/axion/train_pipeline.py:242-244`):** Each rank prunes `checkpoints[:-keep]` locally without cross-rank commit coordination. A single stage failing to save can leave no common step across ranks.
+4. **`tie_embeddings=True` Unsupported in Pipeline:** `StageModule` ignores `tie_embeddings` (stage 0 and stage 2 always hold separate tensors), whereas `params.py` deducts `lm_head` when `tie_embeddings=True`.
+5. **Default Config & CLI Flag Traps:**
+   - `scripts/run_week_training.py` defaults to legacy `--config configs/axion_1b_week.yaml` and `--token-target 586_000_000` — always pass `--config` and `--token-target` explicitly.
+   - `scripts/train_tokenizer.py` takes `--out-dir` and `--prefix` (not `--model-prefix` as shown in `README.md`) and hardcodes `DATASET_PREFIX = "sample/10BT/"`.
+   - `scripts/merge_ckpt.py` merges `--kind final` or `--kind relic-0-PQ` only (not periodic `step*` shards; use `scripts/export_hf.py` for periodic steps).
+6. **Sync & Process-Cleanup Hazards:**
+   - `scripts/sync_subhalo.sh` uses `rsync -az --delete` (excluding runtime dirs like `data/`, `relics/`, `experiments/`).
+   - `run_week_training.py --sync-data` rsyncs all of `data/` without `--delete` — avoid leaving stray large files or `.fineweb_shards` inside `data/`.
+   - `launch_m1.sh`'s signal trap kills local SSH clients without allocating a remote TTY, so manual `Ctrl-C` outside `systemd` can leave remote `torchrun` processes running.
+   - `scripts/run_experiments.py` deletes `relics/<run>` after each trial unless `--keep-relics` is passed, and `kill -9`s remote `axion.train_pipeline` processes on launch timeout.
+7. **Big Rip Warmup Blind Spot:** `JsonlLogger.losses` is not repopulated from `metrics.jsonl` on resume, so the 3× trailing-median divergence guard only activates after 20 resumed steps (NaN/Inf guard is always active).
+8. **Hardcoded Ops Paths vs. Configurable Library Code:** `systemd/axion-1b-pretrain.service` and `scripts/verify_cuda_stack.sh` reference `/home/lence/MyLabs-LLC/Axion`; `launch_m1.sh` / `setup_node.sh` default `UV` to `/home/lence/.local/bin/uv`. Keep `src/axion/` completely free of hardcoded machine-local paths.
+
+---
+
+## 6. Cluster Topology (`Subhalo-0`) & Commands
+
+### Subhalo-0 Hosts
+
+| Rank | Node Name | Hostname | Static IP | `AXION_IFACES` | Pipeline Stage |
+|---|---|---|---|---|---|
+| 0 | `macho0` | `oblivion` | `192.168.77.232` | `ens37` | Stage 0 (`embed` + first layers, master, MLflow) |
+| 1 | `macho1` | `oblivion1` | `192.168.77.217` | `ens33` | Stage 1 (middle layers) |
+| 2 | `macho2` | `oblivion2` | `192.168.77.156` | `ens35` | Stage 2 (last layers + `norm` + `lm_head` + loss) |
+
+- Treat `oblivion`, `oblivion1`, and `oblivion2` as separate slow-link (1 GbE) nodes (`NCCL_IB_DISABLE=1`, explicit `NCCL_SOCKET_IFNAME` / `GLOO_SOCKET_IFNAME`).
+- Default master ports: `29500` (`launch_m1.sh`), `29610` (`run_week_training.py`), `29630` (`axion-1b-pretrain.service`).
+- Validate corpus metadata and tokenizer SHA-256 before synchronizing `data/` across nodes.
+
+### Build, Test & Verification Commands
+
+Use the repository-managed `uv` environment:
+
+```bash
+uv sync --extra dev                                         # install/update deps + pytest
+uv run pytest -q                                            # run test suite (all CPU-only)
+uv run python -m py_compile scripts/*.py src/axion/*.py src/axion/hf/*.py
+```
+
+### Local Smokes & Operational Workflows
+
+```bash
+# Single-device 1M smoke
+uv run -m axion.train_single --config configs/axion_1m.yaml --steps 2
+
+# 3-rank local CPU pipeline smoke
+CUDA_VISIBLE_DEVICES='' uv run torchrun --standalone --nproc-per-node=3 \
+  -m axion.train_pipeline --config configs/axion_1m.yaml --steps 1
+
+# 3-node cluster launch (inspect config & env vars before starting GPU work)
+./scripts/launch_m1.sh configs/axion_1m.yaml
+
+# Merge, evaluate, sample, and summarize a completed run
+uv run scripts/merge_ckpt.py relics/<run> --config configs/axion_250m.yaml
+uv run scripts/evaluate_relic.py relics/<run>/merged.pt --config configs/axion_250m.yaml --batches 4
+uv run scripts/haloscope.py relics/<run>/merged.pt --config configs/axion_250m.yaml --prompt "The universe"
+uv run scripts/rotation_curve.py runs/<run>
+
+# Zero-shot benchmarks (pinned lm-eval)
+uv run --with lm-eval==0.4.12 scripts/evaluate_benchmarks.py \
+  --relic relics/<run>/merged.pt --config configs/axion_250m.yaml \
+  --tokenizer data/tokenizer/axion16k.model --out reports/axion_250m_benchmarks.json
+
+# Export a retained periodic distributed checkpoint to Hugging Face format
+uv run --extra export scripts/export_hf.py \
+  --run-name macho-1b-finewebedu-20b --step 36000 \
+  --config configs/axion_1b.yaml --tokenizer data/tokenizer/axion16k.model
+```
+
+---
+
+## 7. CUDA / C++ Native Track (`cuda/`)
+
+An isolated **pure C++20 + CUDA** implementation of the Axion scaffold with **zero Python, zero PyTorch, and zero third-party dependencies** — built directly on the CUDA Runtime API (`nvcc`) targeting Ampere `sm_86` (RTX 3090).
+
+### Current Rung: 1-Parameter Baseline (`Model1P`)
+- **Model:** Single scalar GPU weight `w` (`1` `float` parameter), linear prediction $\hat{y} = w \cdot x$, MSE loss $\mathcal{L} = \frac{1}{N}\sum (w x_i - y_i)^2$, and analytic gradient $\frac{\partial \mathcal{L}}{\partial w} = \frac{2}{N}\sum (w x_i - y_i) x_i$.
+- **Modules:**
+  - `cuda/include/cuda_check.cuh`: `CUDA_CHECK` error macro and device banner.
+  - `cuda/include/config.hpp`: `TrainConfig` struct + CLI parser (`--steps`, `--samples`, `--lr`, `--init-w`, `--target-w`, `--grad-clip`, `--seed`, `--run-name`).
+  - `cuda/include/metrics.hpp`: `JsonlLogger` + **Big Rip** guard (halts on NaN/Inf or >3× trailing 20-step median loss).
+  - `cuda/include/relic.hpp`: Atomic binary checkpoint save/load (`.tmp` → `rename`, `AXNCU1P` magic header, `relic-0-PQ.bin` & `final.bin`).
+  - `cuda/include/model_1p.cuh` & `cuda/src/model_1p.cu`: GPU dataset generation (`splitmix32`), fused forward/loss/grad kernel with shared-memory block reduction + `atomicAdd`, and on-device clipped SGD kernel (`sgd_step_kernel`).
+  - `cuda/src/train_single.cu`: Single-GPU M0 trainer writing `runs/<run>/metrics.jsonl` and `relics/<run>/{relic-0-PQ,final}.bin`.
+  - `cuda/tests/test_1p.cu` & `cuda/tests/test_host.cpp`: GPU parity/convergence tests and host-only C++20 contract tests.
+
+### Build, Run & Test Commands (`cuda/`)
+
+```bash
+make -C cuda                 # compile build/train_single with nvcc (CUDA_ARCH=sm_86)
+make -C cuda test            # run host C++ tests + CUDA GPU parity/convergence tests
+make -C cuda run             # run 100-step 1-param GPU training smoke
+make -C cuda check-host      # run pure C++20 host tests via g++ (no nvcc required)
+make -C cuda clean           # remove cuda/build/
+```
+
+### Guardrails for `cuda/`
+- Keep `cuda/` strictly **pure C++20 + CUDA** (no Python bindings, no PyTorch/libtorch, no external ML libraries).
+- Keep `cuda/` completely isolated from the active Python 1B run (`src/axion/`, `configs/`, `systemd/`).
+- Every scaling step (1 param → tiny MLP → transformer → NCCL P2P) must preserve exact CPU reference parity tests in `cuda/tests/`.
+
+---
+
+## 8. Coding Style, Testing & Git Conventions
+
+### Coding Style
+- Python 3.12-compatible (`requires-python >= 3.11`), 4-space indentation, type annotations, and concise comments only where behavior is non-obvious.
+- `snake_case` for functions/variables, `PascalCase` for classes, descriptive lowercase names for configs and run directories.
+- Prefer existing helpers and pure PyTorch / `torch.distributed` patterns over new abstractions. Keep modules focused and readable.
+- Record architecture, token counts, validation scores, and communication metrics for every substantial run.
+
+### Testing Guidelines
+- Organize tests by module (`tests/test_<module>.py`) and name tests `test_<behavior>`.
+- Current test suite (9 files, 22 tests): `test_data.py`, `test_prepare_data.py`, `test_model.py`, `test_params.py`, `test_stages.py`, `test_training.py`, `test_run_week_training.py`, `test_export_hf.py` (uses `pytest.importorskip("transformers")`), `test_publish_hf_checkpoint.py` (uses PATH shims).
+- **Known test coverage gaps to address when touching those areas:** no unit test for `scripts/merge_ckpt.py`, no numerical forward/backward parity test between `StageModule(0..2)` and unpartitioned `AxionModel`, and no multi-rank Gloo checkpoint save/resume smoke test inside `tests/`.
+- Add focused regression coverage for data contracts, checkpoint recovery, distributed coordination, and metric/export changes. Run `uv run pytest -q` before committing.
+
+### Commits & Pull Requests
+- Use short, imperative commit subjects (e.g., `Fix corpus resume validation`, `Add 250M training config`). Keep commits focused.
+- PRs should explain the change, list verification commands, state configuration/dataset assumptions, and include relevant MLflow run names or metric artifacts for training changes.
+- Never commit datasets, checkpoints, secrets, local databases, or generated logs.
