@@ -15,12 +15,12 @@
         }                                                                     \
     } while (0)
 
-namespace axion_cuda {
+namespace axino {
 
 inline void print_device_banner(int device = 0) {
     cudaDeviceProp prop{};
     CUDA_CHECK(cudaGetDeviceProperties(&prop, device));
-    std::printf("CUDA device %d: %s (sm_%d%d, %.1f MiB)\n",
+    std::printf("Axino CUDA device %d: %s (sm_%d%d, %.1f MiB)\n",
                 device,
                 prop.name,
                 prop.major,
@@ -28,4 +28,4 @@ inline void print_device_banner(int device = 0) {
                 static_cast<double>(prop.totalGlobalMem) / (1024.0 * 1024.0));
 }
 
-}  // namespace axion_cuda
+}  // namespace axino

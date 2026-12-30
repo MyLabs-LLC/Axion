@@ -3,9 +3,9 @@
 #include <cstdint>
 #include <span>
 
-static_assert(__cplusplus >= 202002L, "Axion CUDA track requires C++20");
+static_assert(__cplusplus >= 202002L, "Axino CUDA track requires C++20");
 
-namespace axion_cuda {
+namespace axino {
 
 struct StepResult {
     float loss = 0.0f;
@@ -14,7 +14,7 @@ struct StepResult {
     float step_ms = 0.0f;
 };
 
-// Minimal 1-parameter GPU model: y_hat = w * x, trained with MSE loss.
+// Minimal 1-parameter GPU model (axino-1p): y_hat = w * x, trained with MSE loss.
 // All parameters, activations/data, loss reduction, backward gradient,
 // and optimizer updates execute on the CUDA device.
 class Model1P {
@@ -51,4 +51,4 @@ class Model1P {
     float* d_y_ = nullptr;
 };
 
-}  // namespace axion_cuda
+}  // namespace axino

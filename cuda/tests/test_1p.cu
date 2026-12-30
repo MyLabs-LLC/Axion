@@ -20,8 +20,8 @@ void expect(bool cond, const char* msg) {
 }
 
 void test_parameter_count_and_weight_roundtrip() {
-    expect(axion_cuda::Model1P::parameter_count() == 1, "model must have exactly 1 parameter");
-    axion_cuda::Model1P model(64, 0.25f);
+    expect(axino::Model1P::parameter_count() == 1, "model must have exactly 1 parameter");
+    axino::Model1P model(64, 0.25f);
     expect(std::fabs(model.weight() - 0.25f) == 0.0f, "initial weight must match");
     model.set_weight(-1.5f);
     expect(std::fabs(model.weight() - (-1.5f)) == 0.0f, "updated weight must match");
@@ -48,7 +48,7 @@ void test_gpu_forward_backward_matches_cpu_exact() {
     ref_loss /= static_cast<double>(kN);
     ref_grad /= static_cast<double>(kN);
 
-    axion_cuda::Model1P model(kN, w);
+    axino::Model1P model(kN, w);
     model.upload_batch(h_x, h_y);
     float gpu_loss = 0.0f;
     float gpu_grad = 0.0f;
@@ -62,31 +62,31 @@ void test_gpu_forward_backward_matches_cpu_exact() {
 
 void test_training_converges_to_target_weight() {
     const float target_w = 3.14159f;
-    axion_cuda::Model1P model(8192, 0.02f);
+    axino::Model1P model(8192, 0.02f);
     for (int step = 0; step < 120; ++step) {
         model.generate_synthetic_batch(target_w, 1337u, step);
         (void)model.train_step(0.25f, 10.0f);
     }
     expect(std::fabs(model.weight() - target_w) < 1e-4f,
-           "1-parameter model must converge to target_weight");
+           "axino-1p model must converge to target_weight");
 }
 
 void test_relic_checkpoint_and_big_rip() {
     const std::filesystem::path tmp_dir =
-        std::filesystem::temp_directory_path() / "axion_cuda_test_1p";
+        std::filesystem::temp_directory_path() / "axino_test_1p";
     std::filesystem::remove_all(tmp_dir);
 
     const auto relic_path = tmp_dir / "relic-0-PQ.bin";
-    axion_cuda::save_relic_1p(relic_path, 42, 1.234567f);
-    const auto loaded = axion_cuda::load_relic_1p(relic_path);
+    axino::save_relic_1p(relic_path, 42, 1.234567f);
+    const auto loaded = axino::load_relic_1p(relic_path);
     expect(loaded.step == 42, "loaded relic step mismatch");
     expect(loaded.param_count == 1, "loaded relic param_count mismatch");
     expect(loaded.weight == 1.234567f, "loaded relic weight must be bit-exact");
 
-    axion_cuda::JsonlLogger logger(tmp_dir / "run", 3.0);
+    axino::JsonlLogger logger(tmp_dir / "run", 3.0);
     bool caught_nan = false;
     try {
-        logger.log(axion_cuda::StepMetrics{
+        logger.log(axino::StepMetrics{
             .optimizer_step = 1,
             .loss = std::numeric_limits<double>::quiet_NaN(),
         });
@@ -102,12 +102,12 @@ void test_relic_checkpoint_and_big_rip() {
 
 int main() {
     try {
-        axion_cuda::print_device_banner(0);
+        axino::print_device_banner(0);
         test_parameter_count_and_weight_roundtrip();
         test_gpu_forward_backward_matches_cpu_exact();
         test_training_converges_to_target_weight();
         test_relic_checkpoint_and_big_rip();
-        std::printf("ALL CUDA 1P TESTS PASSED\n");
+        std::printf("ALL AXINO-1P CUDA TESTS PASSED\n");
         return 0;
     } catch (const std::exception& ex) {
         std::fprintf(stderr, "TEST FAILURE: %s\n", ex.what());

@@ -7,7 +7,7 @@
 #include <cstdint>
 #include <stdexcept>
 
-namespace axion_cuda {
+namespace axino {
 
 namespace {
 
@@ -214,4 +214,4 @@ void Model1P::set_weight(float w) {
     CUDA_CHECK(cudaMemcpy(d_weight_, &w, sizeof(float), cudaMemcpyHostToDevice));
 }
 
-}  // namespace axion_cuda
+}  // namespace axino

@@ -11,7 +11,7 @@
 #include <string>
 #include <vector>
 
-namespace axion_cuda {
+namespace axino {
 
 struct StepMetrics {
     int step = 0;
@@ -83,4 +83,4 @@ class JsonlLogger {
     std::vector<double> losses_;
 };
 
-}  // namespace axion_cuda
+}  // namespace axino

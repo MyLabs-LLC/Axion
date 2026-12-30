@@ -7,10 +7,10 @@
 #include <stdexcept>
 #include <string>
 
-namespace axion_cuda {
+namespace axino {
 
 struct Relic1P {
-    char magic[8] = {'A', 'X', 'N', 'C', 'U', '1', 'P', '\0'};
+    char magic[8] = {'A', 'X', 'I', 'N', 'O', '1', 'P', '\0'};
     uint32_t version = 1;
     uint32_t param_count = 1;
     uint64_t step = 0;
@@ -60,4 +60,4 @@ inline Relic1P load_relic_1p(const std::filesystem::path& path) {
     return relic;
 }
 
-}  // namespace axion_cuda
+}  // namespace axino

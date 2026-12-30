@@ -1,52 +1,113 @@
-# Axion CUDA/C++ Track — 1-Parameter Baseline
+# Axino — Pure C++20 + CUDA Track
 
-Pure **C++20 + CUDA** implementation of the Axion training scaffold — **zero Python, zero PyTorch, zero third-party frameworks**.
+**Axino** (*"little axion"*) is the lean, native **C++20 + CUDA** sibling of Axion — **zero Python, zero PyTorch, zero third-party ML frameworks** (built solely on CUDA Runtime + cuBLAS + POSIX `mmap`).
 
-Starts at the smallest possible rung: a **1-parameter model** ($\hat{y} = w \cdot x$, 1 `float` on GPU) with:
-- Fused CUDA forward, MSE loss, and analytic gradient reduction (`src/model_1p.cu`)
-- On-device clipped SGD step (`sgd_step_kernel`)
-- Atomic binary relic checkpoints (`relic-0-PQ.bin`, `final.bin`) (`include/relic.hpp`)
-- JSONL step metrics + **Big Rip** divergence guard (`include/metrics.hpp`)
-- Pure C++/CUDA parity and convergence tests (`tests/test_1p.cu`, `tests/test_host.cpp`)
+## Scaling Rungs (All Implemented & Parity-Tested)
+
+| Rung | Binary | Params | Architecture |
+|---|---|---|---|
+| **Rung 0** | `build/axino-1p` | `1` | Scalar GPU regression ($\hat{y} = w \cdot x$), MSE loss, clipped SGD, optional FineWeb-Edu `--data` memmap |
+| **Rung 1** | `build/axino-bigram` | `V²` (`65,536` at `V=256`, `16.8M` at `V=4096`) | Next-token lookup logits, fused softmax + cross-entropy CUDA kernel, AdamW + cosine LR, built-in haloscope sampler |
+| **Rung 2** | `build/axino-1m` | `2,229,888` (`axion_1m` defaults) | Full Axion-1M decoder: pre-norm `RMSNorm`, **interleaved RoPE**, fused-QKV causal MHA, exact-erf **GELU** MLP, untied `embed`/`lm_head`, **OCP MXFP6 (`E2M3`/`E3M2` + `E8M0`) default** with BF16 Tensor Core `cublasGemmEx` & packed 6-bit activations/relics (`--precision fp6|bf16|fp32`), built-in haloscope |
+| **CPU Track** | `build/axino-cpu` | All 3 rungs (`1p`, `bigram`, `1m`) | Pure C++20 (`g++ -O3 -march=native -fopenmp`), zero CUDA required, 4×4 register-tiled AVX2/FMA GEMMs, OCP MXFP6 (`--precision fp6|fp32`), cross-loads GPU `AXINO6M`/`AXINO1M` relics for fast local CPU training & inference |
 
 ## Layout
 
 ```text
 cuda/
-  Makefile                 # nvcc (sm_86 default for RTX 3090) + g++ host checks
+  Makefile                 # nvcc -std=c++20 (sm_86 default for RTX 3090) + g++ host checks
   include/
     cuda_check.cuh         # CUDA_CHECK macro & GPU banner
-    config.hpp             # TrainConfig + CLI arg parser (pure C++20)
-    metrics.hpp            # JsonlLogger + Big Rip guard (pure C++20)
-    relic.hpp              # Atomic binary relic save/load (pure C++20)
-    model_1p.cuh           # 1-parameter CUDA model interface
+    config.hpp             # axino-1p TrainConfig + CLI arg parser (C++20)
+    data.hpp               # POSIX mmap FineWeb-Edu reader (uint16 BPE / uint8 bytes)
+    metrics.hpp            # JsonlLogger + Big Rip divergence guard (C++20)
+    relic.hpp              # Atomic binary checkpoint save/load for axino-1p
+    model_1p.cuh           # Rung 0: axino::Model1P (1 param)
+    model_bigram.cuh       # Rung 1: axino::ModelBigram (V x V)
+    fp6.cuh                # OCP MXFP6 (E2M3/E3M2 + E8M0 block-32) warp-shuffle CUDA codec
+    model_1m.cuh           # Rung 2: axino::Model1M (full Axion-1M Transformer, FP6/BF16/FP32)
+    cpu_models.hpp         # Fast pure C++20 OpenMP + AVX2/FMA CPU backends for all 3 rungs
   src/
-    model_1p.cu            # GPU dataset, fused fwd/loss/grad reduction, SGD kernel
-    train_single.cu        # Single-GPU M0 trainer
+    model_1p.cu            # Rung 0 CUDA kernels
+    train_single.cu        # Rung 0 trainer (build/axino-1p)
+    model_bigram.cu        # Rung 1 fused softmax+CE & AdamW kernels
+    train_bigram.cu        # Rung 1 trainer + haloscope (build/axino-bigram)
+    model_1m.cu            # Rung 2 Transformer forward/backward CUDA + cuBLAS kernels
+    train_1m.cu            # Rung 2 trainer + haloscope (build/axino-1m)
+    cpu_models.cpp         # OpenMP + 4x4 register-tiled AVX2/FMA CPU engines (FP32 + MXFP6)
+    axino_cpu.cpp          # Unified local CPU train/inference CLI (build/axino-cpu, no CUDA needed)
   tests/
-    test_1p.cu             # CUDA parity, convergence, relic & Big Rip tests
-    test_host.cpp          # Pure C++20 host tests (runs without nvcc)
+    test_host.cpp          # Pure C++20 host tests (config, mmap data, metrics/Big Rip, relic)
+    test_cpu.cpp           # Pure C++20 CPU tests (1p, bigram, 1m finite-diff parity + MXFP6)
+    test_1p.cu             # Rung 0 GPU exact CPU parity & convergence tests
+    test_bigram.cu         # Rung 1 GPU exact CPU parity & Bayes-optimal convergence tests
+    test_1m.cu             # Rung 2 GPU exact CPU logits + finite-diff all-layer gradient parity tests
+    test_fp6.cu            # OCP MXFP6 codec, GPU/CPU bit-exact parity, SR unbiasedness, VRAM & relic tests
 ```
 
-## Build & Run
-
-Requires `nvcc` (CUDA Toolkit) and a CUDA GPU (`CUDA_ARCH=sm_86` for RTX 3090):
+## Build & Verify
 
 ```bash
-cd cuda
-make                    # build build/train_single
-make test               # run C++ host tests + CUDA GPU parity/convergence tests
-make run                # train 1-param model for 100 steps -> runs/ & relics/
+make -C cuda                 # build GPU (axino-1p, axino-bigram, axino-1m) + CPU (axino-cpu)
+make -C cuda cpu             # build axino-cpu only (plain g++, zero CUDA required)
+make -C cuda test            # run all 6 test suites (host + cpu + 1p + bigram + 1m + mxfp6)
+make -C cuda test-cpu        # run CPU-only test suites (host + cpu, no GPU required)
+make -C cuda run             # 100-step axino-1p GPU smoke
+make -C cuda run-bigram      # 50-step axino-bigram synthetic GPU smoke
+make -C cuda run-1m          # 20-step axino-1m MXFP6 synthetic GPU smoke
+make -C cuda run-cpu         # 10-step axino-1m MXFP6 local CPU smoke (OpenMP + AVX2/FMA)
+make -C cuda check-host      # pure C++20 host tests via g++ (no nvcc needed)
 ```
 
-Custom run flags:
+## Training on FineWeb-Edu (`HuggingFaceFW/fineweb-edu`)
+
+First prepare a flat `uint16` FineWeb-Edu memmap from the repo root (or `rsync` an existing `data/fineweb_edu_*.bin` from `oblivion`):
 
 ```bash
-./build/train_single --steps 120 --samples 65536 --lr 0.2 --init-w 0.02 --target-w 3.14159
+# Example: 10M train + 200K val FineWeb-Edu tokens with 4K BPE tokenizer (~20 MB)
+uv run scripts/train_tokenizer.py --out-dir data/tokenizer --prefix axion4k --vocab-size 4096
+uv run scripts/prepare_data.py \
+  --tokens 10200000 --train-tokens 10000000 --val-tokens 200000 \
+  --out data/fineweb_edu_10M.bin \
+  --tokenizer data/tokenizer/axion4k.model \
+  --meta data/meta_10m.json
 ```
 
-Host-only C++ verification (works even before `cuda-toolkit` is installed):
+Then run any Axino rung directly on the FineWeb-Edu memmap (zero Python during training):
 
 ```bash
-make check-host
+# Rung 0: 1-parameter data-pipeline smoke on FineWeb-Edu
+./cuda/build/axino-1p \
+  --data data/fineweb_edu_10M.bin --dtype uint16 --vocab-size 4096 --val-tokens 200000 \
+  --steps 100 --run-name axino-1p-fineweb
+
+# Rung 1: Bigram next-token LM on FineWeb-Edu (4K BPE)
+./cuda/build/axino-bigram \
+  --data data/fineweb_edu_10M.bin --dtype uint16 --vocab-size 4096 --val-tokens 200000 \
+  --batch-tokens 16384 --steps 500 --eval-every 100 --run-name axino-bigram-fineweb
+
+# Rung 2: Full Axino-1M (2.23M-param decoder transformer) on FineWeb-Edu in OCP MXFP6 (default)
+./cuda/build/axino-1m \
+  --data data/fineweb_edu_10M.bin --dtype uint16 --vocab-size 4096 --val-tokens 200000 \
+  --precision fp6 --micro-batch 8 --n-microbatches 8 --seq-len 512 --steps 500 \
+  --lr 0.003 --min-lr 0.0003 --warmup-steps 50 --eval-every 100 \
+  --run-name axino-1m-fineweb
+```
+
+For raw UTF-8 byte-level files (zero tokenizer required), pass `--dtype uint8 --vocab-size 256` to any of the three binaries.
+
+## Running Fast on Local CPU (Zero CUDA Required)
+
+`build/axino-cpu` compiles with plain `g++ -std=c++20 -O3 -march=native -fopenmp` (AVX2/FMA + OpenMP multi-core) and reads/writes the exact same `AXINO6M` / `AXINO1M` / `AXINOBG` / `AXINO1P` relics as the GPU binaries:
+
+```bash
+# Train axino-1m in OCP MXFP6 on local CPU
+./cuda/build/axino-cpu --model 1m --precision fp6 \
+  --data data/fineweb_edu_10M.bin --dtype uint16 --vocab-size 4096 \
+  --micro-batch 2 --n-microbatches 2 --seq-len 256 --steps 100
+
+# Fast local CPU haloscope inference from a GPU-trained MXFP6 relic
+./cuda/build/axino-cpu --model 1m --precision fp6 \
+  --load-relic cuda/relics/axino-1m-smoke/final-mxfp6.bin \
+  --seq-len 256 --sample-only --sample-tokens 64
 ```

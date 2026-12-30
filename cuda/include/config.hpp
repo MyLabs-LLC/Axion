@@ -7,9 +7,9 @@
 #include <string>
 #include <string_view>
 
-static_assert(__cplusplus >= 202002L, "Axion CUDA track requires C++20");
+static_assert(__cplusplus >= 202002L, "Axino CUDA track requires C++20");
 
-namespace axion_cuda {
+namespace axino {
 
 struct TrainConfig {
     float init_weight = 0.02f;       // misalignment initial scalar weight w_0
@@ -20,7 +20,11 @@ struct TrainConfig {
     float grad_clip = 10.0f;         // max |grad| clamp (<= 0 disables)
     uint32_t seed = 1337;            // deterministic synthetic dataset seed
     double big_rip_multiplier = 3.0; // halt if loss > multiplier * median(last 20)
-    std::string run_name = "cuda-1p-smoke";
+    std::string data_path = "";      // optional FineWeb-Edu memmap (.bin); empty = synthetic
+    std::string dtype = "uint16";    // uint16 (BPE tokens) or uint8 (raw bytes)
+    int vocab_size = 4096;           // token vocab size (used to normalize FineWeb-Edu tokens)
+    size_t val_tokens = 0;           // held-out validation tokens at tail of memmap
+    std::string run_name = "axino-1p-smoke";
     std::string runs_root = "runs";
     std::string relics_root = "relics";
 };
@@ -35,7 +39,11 @@ inline void print_usage(std::string_view argv0) {
         "  --target-w FLOAT   Ground-truth target weight (default: 3.14159)\n"
         "  --grad-clip FLOAT  Gradient clip norm (default: 10.0)\n"
         "  --seed N           Deterministic seed (default: 1337)\n"
-        "  --run-name NAME    Run directory name (default: cuda-1p-smoke)\n"
+        "  --data PATH        FineWeb-Edu binary memmap (.bin); omit for synthetic\n"
+        "  --dtype TYPE       Token dtype: uint16 or uint8 (default: uint16)\n"
+        "  --vocab-size N     Vocabulary size for normalization (default: 4096)\n"
+        "  --val-tokens N     Held-out tail tokens in memmap (default: 0)\n"
+        "  --run-name NAME    Run directory name (default: axino-1p-smoke)\n"
         "  --help             Show this message\n",
         static_cast<int>(argv0.size()),
         argv0.data());
@@ -69,6 +77,14 @@ inline void print_usage(std::string_view argv0) {
             cfg.grad_clip = std::stof(require_value(i, arg));
         } else if (arg == "--seed") {
             cfg.seed = static_cast<uint32_t>(std::stoul(require_value(i, arg)));
+        } else if (arg == "--data") {
+            cfg.data_path = require_value(i, arg);
+        } else if (arg == "--dtype") {
+            cfg.dtype = require_value(i, arg);
+        } else if (arg == "--vocab-size") {
+            cfg.vocab_size = std::stoi(require_value(i, arg));
+        } else if (arg == "--val-tokens") {
+            cfg.val_tokens = static_cast<size_t>(std::stoull(require_value(i, arg)));
         } else if (arg == "--run-name") {
             cfg.run_name = require_value(i, arg);
         } else {
@@ -88,4 +104,4 @@ inline void print_usage(std::string_view argv0) {
     return cfg;
 }
 
-}  // namespace axion_cuda
+}  // namespace axino

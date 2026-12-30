@@ -29,7 +29,8 @@ Several markdown documents (`CLAUDE.md`, `3B-Model.md`, `3B-8Node-WAN-Design.md`
 
 Physics terms appear in prose, milestones, logs, and operational scripts; **core ML files in `src/axion/` keep plain, greppable names** (flavor never beats clarity):
 
-- **Axion**: the model (`axion-1m`, `axion-25m`, `axion-250m`, `axion-1b`).
+- **Axion**: the PyTorch model (`axion-1m`, `axion-25m`, `axion-250m`, `axion-1b`).
+- **Axino**: the lean, native C++20 + CUDA sibling model (`axino-1p`, `cuda/`).
 - **Subhalo (`Subhalo-0`)**: a 3-node LAN cluster holding one pipeline-sharded replica (`scripts/sync_subhalo.sh`).
 - **macho (`macho0`..`macho2`)**: individual GPU node (`oblivion`, `oblivion1`, `oblivion2`).
 - **dark photon**: P2P transport wrapper (`src/axion/dark_photon.py`).
@@ -63,7 +64,7 @@ src/axion/
     modeling_axion.py       # HF AxionModel & AxionForCausalLM (DynamicCache, SDPA/eager, interleaved RoPE)
 
 configs/               # 7 YAML training/smoke configs (1m, 25m, 250m, 250m_smoke, 1b_week, 1b, 1b_smoke)
-cuda/                  # Pure C++20 + CUDA track (no Python/PyTorch), starting with 1-parameter Model1P
+cuda/                  # Axino: pure C++20 + CUDA track (no Python/PyTorch), starting with axino-1p
 scripts/               # Operational CLI tools & shell scripts (data, sync, launch, supervise, eval, export)
 systemd/               # User unit systemd/axion-1b-pretrain.service for resilient 1B pretraining
 tests/                 # 9 CPU-only pytest files (22 tests) covering contracts, params, HF parity, and supervision
@@ -218,35 +219,41 @@ uv run --extra export scripts/export_hf.py \
 
 ---
 
-## 7. CUDA / C++ Native Track (`cuda/`)
+## 7. Axino — CUDA / C++20 Native Track (`cuda/`)
 
-An isolated **pure C++20 + CUDA** implementation of the Axion scaffold with **zero Python, zero PyTorch, and zero third-party dependencies** — built directly on the CUDA Runtime API (`nvcc`) targeting Ampere `sm_86` (RTX 3090).
+**Axino** (*"little axion"*) is an isolated **pure C++20 + CUDA** implementation of the Axion scaffold in namespace `axino` with **zero Python, zero PyTorch, and zero third-party ML libraries** — built directly on the CUDA Runtime API + cuBLAS (`nvcc -std=c++20`) targeting Ampere `sm_86` (RTX 3090).
 
-### Current Rung: 1-Parameter Baseline (`Model1P`)
-- **Model:** Single scalar GPU weight `w` (`1` `float` parameter), linear prediction $\hat{y} = w \cdot x$, MSE loss $\mathcal{L} = \frac{1}{N}\sum (w x_i - y_i)^2$, and analytic gradient $\frac{\partial \mathcal{L}}{\partial w} = \frac{2}{N}\sum (w x_i - y_i) x_i$.
-- **Modules:**
+### Implemented Rungs
+- **Shared C++20 infrastructure:**
   - `cuda/include/cuda_check.cuh`: `CUDA_CHECK` error macro and device banner.
-  - `cuda/include/config.hpp`: `TrainConfig` struct + CLI parser (`--steps`, `--samples`, `--lr`, `--init-w`, `--target-w`, `--grad-clip`, `--seed`, `--run-name`).
-  - `cuda/include/metrics.hpp`: `JsonlLogger` + **Big Rip** guard (halts on NaN/Inf or >3× trailing 20-step median loss).
-  - `cuda/include/relic.hpp`: Atomic binary checkpoint save/load (`.tmp` → `rename`, `AXNCU1P` magic header, `relic-0-PQ.bin` & `final.bin`).
-  - `cuda/include/model_1p.cuh` & `cuda/src/model_1p.cu`: GPU dataset generation (`splitmix32`), fused forward/loss/grad kernel with shared-memory block reduction + `atomicAdd`, and on-device clipped SGD kernel (`sgd_step_kernel`).
-  - `cuda/src/train_single.cu`: Single-GPU M0 trainer writing `runs/<run>/metrics.jsonl` and `relics/<run>/{relic-0-PQ,final}.bin`.
-  - `cuda/tests/test_1p.cu` & `cuda/tests/test_host.cpp`: GPU parity/convergence tests and host-only C++20 contract tests.
+  - `cuda/include/data.hpp`: Pure C++20 POSIX `mmap` FineWeb-Edu reader (`TokenSource`) supporting Axion's `uint16` BPE memmaps and `uint8` byte streams, held-out validation tails, and deterministic `batch_for_step()` addressing matching `src/axion/data.py`.
+  - `cuda/include/metrics.hpp`: `axino::JsonlLogger` + **Big Rip** guard (halts on NaN/Inf or >3× trailing 20-step median loss).
+- **Rung 0 — `axino-1p` (`cuda/include/model_1p.cuh`, `cuda/src/{model_1p,train_single}.cu`, `cuda/include/{config,relic}.hpp`):** Single scalar GPU weight `w` (`1` `float`), fused MSE/grad reduction kernel, clipped SGD, atomic `AXINO1P` relic, supports synthetic or FineWeb-Edu `--data`.
+- **Rung 1 — `axino-bigram` (`cuda/include/model_bigram.cuh`, `cuda/src/{model_bigram,train_bigram}.cu`):** `V × V` next-token LM with fused softmax + cross-entropy CUDA kernel, AdamW + global L2 clip + cosine LR, atomic `AXINOBG` relic, and built-in haloscope sampler.
+  - `cuda/include/fp6.cuh`: Exact **OCP MXFP6** (`E2M3` weights, `E3M2` activations/gradients, block-32 `E8M0` scales, `4 × 6-bit = 3 bytes` warp-shuffle bit-packing, RNE + unbiased stochastic rounding, `AXINO_HAS_NATIVE_FP6_TC` seam for Blackwell `sm_100+`).
+- **Rung 2 — `axino-1m` (`cuda/include/model_1m.cuh`, `cuda/src/{model_1m,train_1m}.cu`):** Full Axion-1M decoder (`2,229,888` params at `V=4096, d=128, L=6, H=4, d_ff=512, S=512`): pre-norm `RMSNorm`, **interleaved even/odd RoPE**, fused-QKV causal MHA, exact-erf **GELU** MLP, untied `embed`/`lm_head`, `misalignment_init`, `--precision fp6|bf16|fp32` (default `fp6` with physically bit-packed MXFP6 saved activations, BF16 attention matrices, BF16 Tensor Core `cublasGemmEx`, and ~5× smaller `AXINO6M` packed relics), AdamW + gradient accumulation (`1/M` single normalization) + warmup/cosine LR, and built-in haloscope sampler.
+- **Fast Local CPU Track (`cuda/include/cpu_models.hpp`, `cuda/src/{cpu_models,axino_cpu}.cpp`, `build/axino-cpu`):** Pure C++20 (`g++ -O3 -march=native -fopenmp`, zero CUDA required) OpenMP + 4×4 register-tiled AVX2/FMA implementation of all 3 rungs (`1p`, `bigram`, `1m`) with OCP MXFP6 (`--precision fp6|fp32`) and full binary relic compatibility (`AXINO1P`, `AXINOBG`, `AXINO1M`, `AXINO6M`) with GPU checkpoints for local CPU training and haloscope inference.
+- **Tests (`cuda/tests/`):** `test_host.cpp` (host C++20 config/`mmap`/metrics/relic), `test_cpu.cpp` (OpenMP/AVX2 CPU 1p/bigram/1m parity + MXFP6), `test_1p.cu` (GPU exact CPU parity + convergence), `test_bigram.cu` (exact CPU CE + `dL/dW` parity + Bayes-optimal convergence), `test_1m.cu` (exact `2,229,888` param count + double-precision CPU logits parity + finite-difference gradient parity across every tensor family + sequence overfit + relic round-trip), `test_fp6.cu` (all 64 `E2M3`/`E3M2` codes, GPU/CPU bit-exact MXFP6 pack/unpack parity, stochastic rounding unbiasedness, activation VRAM reduction, MXFP6 convergence & `AXINO6M` ~5× relic compression).
 
 ### Build, Run & Test Commands (`cuda/`)
 
 ```bash
-make -C cuda                 # compile build/train_single with nvcc (CUDA_ARCH=sm_86)
-make -C cuda test            # run host C++ tests + CUDA GPU parity/convergence tests
-make -C cuda run             # run 100-step 1-param GPU training smoke
+make -C cuda                 # compile GPU (axino-1p, axino-bigram, axino-1m) + CPU (axino-cpu)
+make -C cuda cpu             # compile axino-cpu only with g++ -O3 -march=native -fopenmp (no nvcc)
+make -C cuda test            # run all 6 test suites (host + cpu + 1p + bigram + 1m + mxfp6)
+make -C cuda test-cpu        # run CPU-only test suites (host + cpu, no GPU required)
+make -C cuda run             # 100-step axino-1p GPU smoke
+make -C cuda run-bigram      # 50-step axino-bigram synthetic GPU smoke
+make -C cuda run-1m          # 20-step axino-1m MXFP6 synthetic GPU smoke
+make -C cuda run-cpu         # 10-step axino-1m MXFP6 local CPU smoke
 make -C cuda check-host      # run pure C++20 host tests via g++ (no nvcc required)
 make -C cuda clean           # remove cuda/build/
 ```
 
 ### Guardrails for `cuda/`
-- Keep `cuda/` strictly **pure C++20 + CUDA** (no Python bindings, no PyTorch/libtorch, no external ML libraries).
+- Keep `cuda/` strictly **pure C++20 + CUDA** (CUDA Runtime / cuBLAS / NCCL only; no Python bindings, no PyTorch/libtorch, no third-party ML libraries).
 - Keep `cuda/` completely isolated from the active Python 1B run (`src/axion/`, `configs/`, `systemd/`).
-- Every scaling step (1 param → tiny MLP → transformer → NCCL P2P) must preserve exact CPU reference parity tests in `cuda/tests/`.
+- Every scaling step (1 param → bigram → transformer → NCCL P2P) must preserve exact CPU reference parity tests in `cuda/tests/`.
 
 ---
 
