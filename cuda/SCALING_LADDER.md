@@ -72,12 +72,15 @@ Build everything first:
 make -C cuda all
 ```
 
-### Option A — Automated Scaling Runner (Recommended)
+### Option A — One-Command `tmux` Launcher (Recommended)
 
-Run any rung (or `all`) with automatic 3-target export + Standard Candles CPU benchmark + live Pareto table:
+Prepares the 4K tokenizer + FineWeb-Edu corpus (with automatic `--resume` if interrupted) and launches the full scaling regression inside a detached `tmux` session:
 
 ```bash
-# Run the full 1M -> 128M Chinchilla (20x) scaling regression:
+# Launch 1M -> 128M Chinchilla (20x) regression in tmux (add --sweep-depth or --attach):
+./cuda/scripts/launch_scaling_tmux.sh --rung all --regime chinchilla --attach
+
+# Or run the scaling script directly when data is already prepared:
 ./cuda/scripts/run_scaling_ladder.sh \
   --rung all --regime chinchilla \
   --data data/fineweb_edu_2.6B_axion4k.bin --val-tokens 10000000 \
