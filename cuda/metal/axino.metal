@@ -116,35 +116,32 @@ struct MatvecParams {
     uint accumulate;  // 0 = overwrite y, 1 = y += W @ x
 };
 
-// Fused OCP MXFP6 E2M3 register-dequantize + matvec: y[N] = W_mxfp6[N, K] @ x[K].
-// Cuts Apple Silicon unified-memory weight bandwidth by ~5.1x vs FP32!
+// Apple Silicon SIMD-Group Fused OCP MXFP6 E2M3 Register-Dequantize GEMV:
+//   y[out_dim] = (accumulate ? y : 0) + W_mxfp6[out_dim, in_dim] @ x[in_dim]
+// 4 simdgroups (128 threads) per threadgroup -> 4 output rows per threadgroup,
+// 32 lanes per simdgroup = 1 OCP MXFP6 block per step, zero threadgroup memory barriers!
 kernel void mxfp6_e2m3_matvec_kernel(device const uchar* w_data [[buffer(0)]],
                                      device const uchar* w_scales [[buffer(1)]],
                                      device const float* x [[buffer(2)]],
                                      device float* y [[buffer(3)]],
                                      constant MatvecParams& p [[buffer(4)]],
-                                     uint row [[threadgroup_position_in_grid]],
-                                     uint tid [[thread_position_in_threadgroup]]) {
+                                     uint tg_id [[threadgroup_position_in_grid]],
+                                     uint sg_id [[simdgroup_index_in_threadgroup]],
+                                     uint lane [[thread_index_in_simdgroup]],
+                                     uint sg_count [[simdgroups_per_threadgroup]]) {
+    uint row = tg_id * sg_count + sg_id;
     if (row >= p.out_dim) {
         return;
     }
-    threadgroup float s_sum[kTgSize];
     uint row_base = row * p.in_dim;
     float acc = 0.0f;
-    for (uint k = tid; k < p.in_dim; k += kTgSize) {
+    for (uint k = lane; k < p.in_dim; k += 32u) {
         float w = unpack_mxfp6_e2m3(w_data, w_scales, row_base + k);
         acc += w * x[k];
     }
-    s_sum[tid] = acc;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint off = kTgSize >> 1; off > 0u; off >>= 1) {
-        if (tid < off) {
-            s_sum[tid] += s_sum[tid + off];
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-    if (tid == 0u) {
-        y[row] = (p.accumulate != 0u) ? (y[row] + s_sum[0]) : s_sum[0];
+    acc = simd_sum(acc);
+    if (lane == 0u) {
+        y[row] = (p.accumulate != 0u) ? (y[row] + acc) : acc;
     }
 }
 
@@ -152,27 +149,22 @@ kernel void fp32_matvec_kernel(device const float* W [[buffer(0)]],
                                device const float* x [[buffer(1)]],
                                device float* y [[buffer(2)]],
                                constant MatvecParams& p [[buffer(3)]],
-                               uint row [[threadgroup_position_in_grid]],
-                               uint tid [[thread_position_in_threadgroup]]) {
+                               uint tg_id [[threadgroup_position_in_grid]],
+                               uint sg_id [[simdgroup_index_in_threadgroup]],
+                               uint lane [[thread_index_in_simdgroup]],
+                               uint sg_count [[simdgroups_per_threadgroup]]) {
+    uint row = tg_id * sg_count + sg_id;
     if (row >= p.out_dim) {
         return;
     }
-    threadgroup float s_sum[kTgSize];
     device const float* w_row = W + row * p.in_dim;
     float acc = 0.0f;
-    for (uint k = tid; k < p.in_dim; k += kTgSize) {
+    for (uint k = lane; k < p.in_dim; k += 32u) {
         acc += w_row[k] * x[k];
     }
-    s_sum[tid] = acc;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint off = kTgSize >> 1; off > 0u; off >>= 1) {
-        if (tid < off) {
-            s_sum[tid] += s_sum[tid + off];
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-    if (tid == 0u) {
-        y[row] = (p.accumulate != 0u) ? (y[row] + s_sum[0]) : s_sum[0];
+    acc = simd_sum(acc);
+    if (lane == 0u) {
+        y[row] = (p.accumulate != 0u) ? (y[row] + acc) : acc;
     }
 }
 

@@ -1,5 +1,6 @@
 #include "cuda_check.cuh"
 #include "data.hpp"
+#include "export_targets.hpp"
 #include "metrics.hpp"
 #include "model_1m.cuh"
 
@@ -278,21 +279,25 @@ int main(int argc, char** argv) {
                 }
             }
 
-            const std::filesystem::path final_relic =
-                (cfg.model.precision == axino::Precision::MXFP6)
-                    ? (relic_dir / "final-mxfp6.bin")
-                    : (relic_dir / "final.bin");
-            if (cfg.model.precision == axino::Precision::MXFP6) {
-                model.save_relic_mxfp6(final_relic, static_cast<uint64_t>(cfg.steps));
-            } else {
-                model.save_relic(final_relic, static_cast<uint64_t>(cfg.steps));
+            const std::filesystem::path mxfp6_relic = relic_dir / "final-mxfp6.bin";
+            model.save_relic_mxfp6(mxfp6_relic, static_cast<uint64_t>(cfg.steps));
+            if (cfg.model.precision != axino::Precision::MXFP6) {
+                model.save_relic(relic_dir / "final.bin", static_cast<uint64_t>(cfg.steps));
             }
-            const double relic_mb =
-                static_cast<double>(std::filesystem::file_size(final_relic)) / (1024.0 * 1024.0);
-            std::printf("done: metrics=%s relic=%s (%.2f MiB)\n",
-                        logger.path().string().c_str(),
-                        final_relic.string().c_str(),
-                        relic_mb);
+            const auto exported =
+                axino::export_three_target_relics(mxfp6_relic, relic_dir / "targets", cfg.run_name);
+            const double relic_mb = static_cast<double>(exported.bytes_per_file) / (1024.0 * 1024.0);
+            std::printf(
+                "done: metrics=%s\n"
+                "  3 inference targets exported (%.2f MiB each, OCP MXFP6 E2M3):\n"
+                "    [cuda]      %s\n"
+                "    [apple-gpu] %s\n"
+                "    [intel-cpu] %s\n",
+                logger.path().string().c_str(),
+                relic_mb,
+                exported.cuda_path.string().c_str(),
+                exported.apple_path.string().c_str(),
+                exported.intel_cpu_path.string().c_str());
         } else {
             std::printf(
                 "model=axino-1m mode=cuda-infer precision=%s params=%zu vram=(total=%.1fMiB)\n",

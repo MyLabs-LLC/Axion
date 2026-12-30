@@ -9,8 +9,10 @@
 | **Rung 0** | `build/axino-1p` | `1` | Scalar GPU regression ($\hat{y} = w \cdot x$), MSE loss, clipped SGD, optional FineWeb-Edu `--data` memmap |
 | **Rung 1** | `build/axino-bigram` | `V²` (`65,536` at `V=256`, `16.8M` at `V=4096`) | Next-token lookup logits, fused softmax + cross-entropy CUDA kernel, AdamW + cosine LR, built-in haloscope sampler |
 | **Rung 2** | `build/axino-1m` | `2,229,888` (`axion_1m` defaults) | Full Axion-1M decoder: pre-norm `RMSNorm`, **interleaved RoPE**, fused-QKV causal MHA, exact-erf **GELU** MLP, untied `embed`/`lm_head`, **OCP MXFP6 (`E2M3`/`E3M2` + `E8M0`) default** with BF16 Tensor Core `cublasGemmEx` & packed 6-bit activations/relics (`--precision fp6|bf16|fp32`), built-in haloscope |
-| **CPU Track** | `build/axino-cpu` | All 3 rungs (`1p`, `bigram`, `1m`) | Pure C++20 (`g++`/`clang++`, zero CUDA required), OpenMP + 4×4 register-tiled AVX2/FMA / NEON GEMMs, OCP MXFP6 (`--precision fp6|fp32`), cross-loads GPU `AXINO6M`/`AXINO1M` relics for fast local CPU training & inference |
-| **Apple GPU (Metal)** | `build/axino-metal` | Any `AXINO6M`/`AXINO1M` relic | Native **Metal Shading Language** (`metal/axino.metal` + `metal/axino_metal.mm`) with on-GPU KV cache and fused **OCP MXFP6 `E2M3` register-dequantize matvec** (zero host unpacking, unified memory, 5.1× lower weight bandwidth on Apple Silicon) |
+| **CUDA Inference** | `build/axino-infer-cuda` | `*-cuda.axino` (`AXINO6M`) | Dedicated NVIDIA CUDA runtime: on-GPU KV cache + warp-shuffle (`__shfl_down_sync`) fused OCP MXFP6 `E2M3` GEMV (no cuBLAS, ~3 MiB total VRAM for `axino-1m`) |
+| **Apple GPU Inference** | `build/axino-infer-apple` | `*-apple.axino` (`AXINO6M`) | Dedicated Apple Silicon Metal runtime (`metal/axino.metal` + `metal/axino_metal.mm`): `simd_sum` 4-row-per-threadgroup fused MXFP6 `E2M3` GEMV + unified-memory KV cache |
+| **Intel Linux CPU Inference** | `build/axino-infer-intel-cpu` | `*-intel-cpu.axino` (`AXINO6M`) | Dedicated Intel x86-64 Linux runtime (`-mavx2 -mfma -fopenmp`): explicit `<immintrin.h>` AVX2+FMA3 fused MXFP6 `E2M3` GEMV (L1 LUT + factored `E8M0` scale) + L3-resident KV cache |
+| **CPU Trainer / Fallback** | `build/axino-cpu` | All 3 rungs (`1p`, `bigram`, `1m`) | Pure C++20 (`g++`/`clang++`, zero CUDA required) OpenMP + 4×4 register-tiled GEMM CPU trainer & fallback sampler |
 
 ## Layout
 
@@ -27,6 +29,9 @@ cuda/
     model_bigram.cuh       # Rung 1: axino::ModelBigram (V x V)
     fp6.cuh                # OCP MXFP6 (E2M3/E3M2 + E8M0 block-32) warp-shuffle CUDA codec
     model_1m.cuh           # Rung 2: axino::Model1M (full Axion-1M Transformer, FP6/BF16/FP32)
+    export_targets.hpp     # Auto-exports 3 target relics: cuda, apple-silicon, intel-linux-cpu
+    infer_cuda.cuh         # Dedicated KV-cached warp-shuffle MXFP6 CUDA inference engine
+    infer_intel_cpu.hpp    # Dedicated KV-cached AVX2+FMA3 MXFP6 Intel x86-64 Linux CPU engine
     cpu_models.hpp         # Fast pure C++20 OpenMP + AVX2/FMA CPU backends for all 3 rungs
   src/
     model_1p.cu            # Rung 0 CUDA kernels
@@ -34,28 +39,33 @@ cuda/
     model_bigram.cu        # Rung 1 fused softmax+CE & AdamW kernels
     train_bigram.cu        # Rung 1 trainer + haloscope (build/axino-bigram)
     model_1m.cu            # Rung 2 Transformer forward/backward CUDA + cuBLAS kernels
-    train_1m.cu            # Rung 2 trainer + CUDA haloscope (build/axino-1m)
+    train_1m.cu            # Rung 2 trainer + auto-export of all 3 inference targets (build/axino-1m)
     cpu_models.cpp         # OpenMP + 4x4 register-tiled AVX2/FMA CPU engines (FP32 + MXFP6)
     axino_cpu.cpp          # Unified local CPU train/inference CLI (build/axino-cpu, no CUDA needed)
+  infer/
+    infer_cuda.cu          # Dedicated NVIDIA CUDA KV-cached MXFP6 CLI (build/axino-infer-cuda)
+    infer_intel_cpu.cpp    # Dedicated Intel Linux AVX2+FMA3 KV-cached MXFP6 CLI (build/axino-infer-intel-cpu)
   metal/
-    axino.metal            # Apple GPU Metal compute shaders (fused MXFP6 matvec, RMSNorm, RoPE, KV-cache MHA, GELU)
-    axino_metal.mm         # macOS Objective-C++20 Metal inference runtime (build/axino-metal)
+    axino.metal            # Apple Silicon Metal simd_sum MXFP6 GEMV + KV-cache MHA shaders
+    axino_metal.mm         # Dedicated Apple Silicon GPU runtime (build/axino-infer-apple)
   tests/
-    test_host.cpp          # Pure C++20 host tests (config, mmap data, metrics/Big Rip, relic)
+    test_host.cpp          # Pure C++20 host tests (config, mmap data, metrics/Big Rip, relic, Metal erf)
     test_cpu.cpp           # Pure C++20 CPU tests (1p, bigram, 1m finite-diff parity + MXFP6)
     test_1p.cu             # Rung 0 GPU exact CPU parity & convergence tests
     test_bigram.cu         # Rung 1 GPU exact CPU parity & Bayes-optimal convergence tests
     test_1m.cu             # Rung 2 GPU exact CPU logits + finite-diff all-layer gradient parity tests
     test_fp6.cu            # OCP MXFP6 codec, GPU/CPU bit-exact parity, SR unbiasedness, VRAM & relic tests
+    test_infer.cu          # Cross-backend KV-cache parity: CUDA vs Intel AVX2+FMA vs full-seq reference
 ```
 
 ## Build & Verify
 
 ```bash
-make -C cuda                 # Linux: CUDA + CPU binaries | macOS: Apple Metal + CPU binaries
-make -C cuda cpu             # build axino-cpu only (plain g++/clang++, zero CUDA required)
-make -C cuda metal           # macOS only: build Apple GPU Metal inference binary (build/axino-metal)
-make -C cuda test            # run all 6 test suites (host + cpu + 1p + bigram + 1m + mxfp6)
+make -C cuda                 # Linux: CUDA + Intel CPU binaries | macOS: Apple Metal + CPU
+make -C cuda infer           # build optimized inference binaries for current OS
+make -C cuda intel-cpu       # build Intel x86-64 Linux AVX2+FMA3 inference binary (build/axino-infer-intel-cpu)
+make -C cuda metal           # macOS only: build Apple Silicon Metal binary (build/axino-infer-apple)
+make -C cuda test            # run all 7 test suites (host + cpu + 1p + bigram + 1m + mxfp6 + 3-target infer)
 make -C cuda test-cpu        # run CPU-only test suites (host + cpu, no GPU required)
 make -C cuda run             # 100-step axino-1p GPU smoke
 make -C cuda run-bigram      # 50-step axino-bigram synthetic GPU smoke
@@ -101,25 +111,25 @@ Then run any Axino rung directly on the FineWeb-Edu memmap (zero Python during t
 
 For raw UTF-8 byte-level files (zero tokenizer required), pass `--dtype uint8 --vocab-size 256` to any of the three binaries.
 
-## Train on CUDA, Run Everywhere (CUDA GPU, Apple Metal GPU, Local CPU)
+## Train on CUDA → Auto-Export & Run 3 Optimized Inference Targets
 
-All three runtimes load the exact same portable **`AXINO6M` (OCP MXFP6, ~1.67 MiB)** or **`AXINO1M` (FP32)** binary relics:
+Every `axino-1m` training run automatically exports three target-tagged OCP MXFP6 (`AXINO6M`, ~`1.67 MiB` each) inference artifacts under `relics/<run>/targets/`:
 
 ```bash
-# 1. Run on NVIDIA CUDA GPU (RTX 3090)
-./cuda/build/axino-1m --precision fp6 \
-  --load-relic cuda/relics/axino-1m-smoke/final-mxfp6.bin \
-  --seq-len 256 --sample-only --sample-tokens 64
+# 1. NVIDIA CUDA GPU (on-GPU KV cache + warp-shuffle fused MXFP6 GEMV, ~3 MiB VRAM)
+./cuda/build/axino-infer-cuda \
+  --relic cuda/relics/axino-1m-smoke/targets/cuda/axino-1m-smoke-cuda.axino \
+  --max-new-tokens 128
 
-# 2. Run on Apple Silicon / Mac GPU (Metal, on-GPU KV cache + fused MXFP6 matvec)
+# 2. Apple Silicon GPU (Metal simd_sum fused MXFP6 GEMV + unified-memory KV cache)
 make -C cuda metal
-./cuda/build/axino-metal \
-  --relic cuda/relics/axino-1m-smoke/final-mxfp6.bin \
-  --max-new-tokens 64
+./cuda/build/axino-infer-apple \
+  --relic cuda/relics/axino-1m-smoke/targets/apple/axino-1m-smoke-apple.axino \
+  --max-new-tokens 128
 
-# 3. Run on Local CPU (Linux x86-64 AVX2/OpenMP or macOS ARM64 NEON, zero GPU required)
-make -C cuda cpu
-./cuda/build/axino-cpu --model 1m --precision fp6 \
-  --load-relic cuda/relics/axino-1m-smoke/final-mxfp6.bin \
-  --seq-len 256 --sample-only --sample-tokens 64
+# 3. Intel x86-64 Linux CPU (explicit AVX2+FMA3 fused MXFP6 GEMV + L3-resident KV cache)
+make -C cuda intel-cpu
+./cuda/build/axino-infer-intel-cpu \
+  --relic cuda/relics/axino-1m-smoke/targets/intel-cpu/axino-1m-smoke-intel-cpu.axino \
+  --max-new-tokens 128
 ```

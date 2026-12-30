@@ -8,6 +8,7 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 
+#include "export_targets.hpp"
 #include "fp6.cuh"
 
 #include <algorithm>
@@ -318,7 +319,9 @@ class AxinoMetalEngine {
                     [enc setBuffer:out_buf offset:0 atIndex:2];
                     [enc setBytes:&mp length:sizeof(mp) atIndex:3];
                 }
-                [enc dispatchThreadgroups:MTLSizeMake(out_dim, 1, 1) threadsPerThreadgroup:tg128];
+                const uint32_t sg_per_tg = kTgSize / 32u;  // 4 rows per threadgroup on Apple Silicon
+                const uint32_t n_tgs = (out_dim + sg_per_tg - 1u) / sg_per_tg;
+                [enc dispatchThreadgroups:MTLSizeMake(n_tgs, 1, 1) threadsPerThreadgroup:tg128];
             };
 
             // 1. Embedding lookup -> buf_x_

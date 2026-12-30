@@ -1,4 +1,6 @@
 #include "cpu_models.hpp"
+#include "export_targets.hpp"
+#include "infer_intel_cpu.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -146,6 +148,25 @@ void test_cpu_1m_parity_and_mxfp6() {
     axino::cpu::Model1MCpu reloaded(tiny_mx, 1, 999u);
     expect(reloaded.load_relic_auto(p6) == 120, "load_relic_auto must detect AXINO6M");
     expect(reloaded.eval_loss(tx, ty, 1, seq) < 0.45f, "reloaded CPU MXFP6 relic must retain low loss");
+
+    // Verify dedicated AVX2+FMA3 KV-cached Intel CPU engine matches full-sequence logits on AXINO6M.
+    const auto exported = axino::export_three_target_relics(p6, tmp / "targets", "axino-cpu-tiny");
+    axino::IntelCpuInferEngine intel_eng(exported.intel_cpu_path);
+    const std::vector<uint32_t> probe_seq(tx.begin(), tx.begin() + 8);
+    axino::cpu::Model1MCpuConfig fp32_ref_cfg = tiny_mx;
+    fp32_ref_cfg.precision = axino::cpu::CpuPrecision::FP32;
+    axino::cpu::Model1MCpu ref_cpu(fp32_ref_cfg, 1, 1u);
+    expect(ref_cpu.load_relic_mxfp6(exported.intel_cpu_path) == 120, "ref_cpu reload mismatch");
+    const auto full_ref = ref_cpu.forward_logits(probe_seq, 1, static_cast<int>(probe_seq.size()));
+    double max_intel_err = 0.0;
+    for (uint32_t pos = 0; pos < probe_seq.size(); ++pos) {
+        const auto& kv_log = intel_eng.forward_token(probe_seq[pos], pos);
+        const float* ref_row = full_ref.data() + static_cast<size_t>(pos) * tiny_mx.vocab_size;
+        for (int v = 0; v < tiny_mx.vocab_size; ++v) {
+            max_intel_err = std::max(max_intel_err, std::fabs(static_cast<double>(kv_log[v] - ref_row[v])));
+        }
+    }
+    expect(max_intel_err < 1e-4, "Intel AVX2+FMA3 KV-cached MXFP6 engine must match reference logits");
     std::filesystem::remove_all(tmp);
 }
 

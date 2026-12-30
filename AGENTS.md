@@ -232,17 +232,22 @@ uv run --extra export scripts/export_hf.py \
 - **Rung 1 — `axino-bigram` (`cuda/include/model_bigram.cuh`, `cuda/src/{model_bigram,train_bigram}.cu`):** `V × V` next-token LM with fused softmax + cross-entropy CUDA kernel, AdamW + global L2 clip + cosine LR, atomic `AXINOBG` relic, and built-in haloscope sampler.
   - `cuda/include/fp6.cuh`: Exact **OCP MXFP6** (`E2M3` weights, `E3M2` activations/gradients, block-32 `E8M0` scales, `4 × 6-bit = 3 bytes` warp-shuffle bit-packing, RNE + unbiased stochastic rounding, `AXINO_HAS_NATIVE_FP6_TC` seam for Blackwell `sm_100+`).
 - **Rung 2 — `axino-1m` (`cuda/include/model_1m.cuh`, `cuda/src/{model_1m,train_1m}.cu`):** Full Axion-1M decoder (`2,229,888` params at `V=4096, d=128, L=6, H=4, d_ff=512, S=512`): pre-norm `RMSNorm`, **interleaved even/odd RoPE**, fused-QKV causal MHA, exact-erf **GELU** MLP, untied `embed`/`lm_head`, `misalignment_init`, `--precision fp6|bf16|fp32` (default `fp6` with physically bit-packed MXFP6 saved activations, BF16 attention matrices, BF16 Tensor Core `cublasGemmEx`, and ~5× smaller `AXINO6M` packed relics), AdamW + gradient accumulation (`1/M` single normalization) + warmup/cosine LR, and built-in haloscope sampler.
-- **Fast Local CPU Track (`cuda/include/cpu_models.hpp`, `cuda/src/{cpu_models,axino_cpu}.cpp`, `build/axino-cpu`):** Pure C++20 (`g++`/`clang++`, zero CUDA required) OpenMP + 4×4 register-tiled AVX2/FMA / NEON implementation of all 3 rungs (`1p`, `bigram`, `1m`) with OCP MXFP6 (`--precision fp6|fp32`) and full binary relic compatibility (`AXINO1P`, `AXINOBG`, `AXINO1M`, `AXINO6M`) with GPU checkpoints for local CPU training and haloscope inference.
-- **Apple GPU Metal Inference Track (`cuda/metal/axino.metal`, `cuda/metal/axino_metal.mm`, `build/axino-metal`):** Pure C++20 + Objective-C++ + Metal Shading Language runtime for macOS / Apple Silicon with on-GPU KV caching and fused OCP MXFP6 `E2M3` register-dequantize matvec shaders (loads CUDA-trained `AXINO6M`/`AXINO1M` relics directly into Apple Silicon unified memory, zero Python/PyTorch).
-- **Tests (`cuda/tests/`):** `test_host.cpp` (host C++20 config/`mmap`/metrics/relic), `test_cpu.cpp` (OpenMP/AVX2 CPU 1p/bigram/1m parity + MXFP6), `test_1p.cu` (GPU exact CPU parity + convergence), `test_bigram.cu` (exact CPU CE + `dL/dW` parity + Bayes-optimal convergence), `test_1m.cu` (exact `2,229,888` param count + double-precision CPU logits parity + finite-difference gradient parity across every tensor family + sequence overfit + relic round-trip), `test_fp6.cu` (all 64 `E2M3`/`E3M2` codes, GPU/CPU bit-exact MXFP6 pack/unpack parity, stochastic rounding unbiasedness, activation VRAM reduction, MXFP6 convergence & `AXINO6M` ~5× relic compression).
+- **Dedicated 3-Target Optimized Inference Engines (Mandatory for Every Axino Model):**
+  - Training always auto-exports all three target-tagged `AXINO6M` MXFP6 inference artifacts via `cuda/include/export_targets.hpp` (`targets/cuda/*-cuda.axino`, `targets/apple/*-apple.axino`, `targets/intel-cpu/*-intel-cpu.axino`):
+  - **NVIDIA CUDA (`cuda/include/infer_cuda.cuh`, `cuda/infer/infer_cuda.cu`, `build/axino-infer-cuda`):** On-GPU KV cache + warp-shuffle (`__shfl_down_sync`) fused OCP MXFP6 `E2M3` register-dequantize GEMV (zero cuBLAS, ~3 MiB total VRAM for `axino-1m`).
+  - **Apple Silicon GPU (`cuda/metal/axino.metal`, `cuda/metal/axino_metal.mm`, `build/axino-infer-apple`):** Pure Objective-C++20 + Metal Shading Language runtime with `simd_sum` 4-row-per-threadgroup fused MXFP6 `E2M3` GEMV and unified-memory on-GPU KV cache.
+  - **Intel x86-64 Linux CPU (`cuda/include/infer_intel_cpu.hpp`, `cuda/infer/infer_intel_cpu.cpp`, `build/axino-infer-intel-cpu`):** Explicit `<immintrin.h>` AVX2 + FMA3 (`-mavx2 -mfma -mf16c -fopenmp`) fused MXFP6 `E2M3` GEMV (L1-resident 256-byte LUT + factored `E8M0` scale) + L3-resident KV cache.
+- **CPU Trainer / Fallback (`cuda/include/cpu_models.hpp`, `cuda/src/{cpu_models,axino_cpu}.cpp`, `build/axino-cpu`):** Pure C++20 OpenMP + 4×4 register-tiled CPU trainer for all 3 rungs (`1p`, `bigram`, `1m`).
+- **Tests (`cuda/tests/`):** `test_host.cpp`, `test_cpu.cpp`, `test_1p.cu`, `test_bigram.cu`, `test_1m.cu`, `test_fp6.cu`, and `test_infer.cu` (verifies 3-target export + `< 1e-4` logit parity and identical token generation across CUDA KV-cache, Intel AVX2+FMA3 KV-cache, and full-sequence reference).
 
 ### Build, Run & Test Commands (`cuda/`)
 
 ```bash
-make -C cuda                 # Linux: compile CUDA + CPU binaries | macOS: compile Apple Metal + CPU
-make -C cuda cpu             # compile axino-cpu only (plain g++/clang++, no nvcc)
-make -C cuda metal           # macOS only: compile Apple GPU Metal inference binary (build/axino-metal)
-make -C cuda test            # run all 6 test suites (host + cpu + 1p + bigram + 1m + mxfp6)
+make -C cuda                 # Linux: compile CUDA + Intel CPU binaries | macOS: Apple Metal + CPU
+make -C cuda infer           # compile optimized inference binaries for current OS
+make -C cuda intel-cpu       # compile Intel x86-64 Linux AVX2+FMA3 inference binary
+make -C cuda metal           # macOS only: compile Apple Silicon Metal inference binary (build/axino-infer-apple)
+make -C cuda test            # run all 7 test suites (host + cpu + 1p + bigram + 1m + mxfp6 + 3-target infer)
 make -C cuda test-cpu        # run CPU-only test suites (host + cpu, no GPU required)
 make -C cuda run             # 100-step axino-1p GPU smoke
 make -C cuda run-bigram      # 50-step axino-bigram synthetic GPU smoke
@@ -256,6 +261,7 @@ make -C cuda clean           # remove cuda/build/
 - Keep `cuda/` strictly **pure C++20 + CUDA** (CUDA Runtime / cuBLAS / NCCL only; no Python bindings, no PyTorch/libtorch, no third-party ML libraries).
 - Keep `cuda/` completely isolated from the active Python 1B run (`src/axion/`, `configs/`, `systemd/`).
 - Every scaling step (1 param → bigram → transformer → NCCL P2P) must preserve exact CPU reference parity tests in `cuda/tests/`.
+- **Mandatory 3-Target Inference Rule:** Every new Axino model must ship and export all three optimized inference targets: (1) **NVIDIA CUDA** (`axino-infer-cuda`, `*-cuda.axino`), (2) **Apple Silicon GPU / Metal** (`axino-infer-apple`, `*-apple.axino`), and (3) **Intel x86-64 Linux CPU / AVX2+FMA3** (`axino-infer-intel-cpu`, `*-intel-cpu.axino`).
 
 ---
 
