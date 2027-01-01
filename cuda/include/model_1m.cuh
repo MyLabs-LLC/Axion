@@ -18,11 +18,15 @@ static_assert(__cplusplus >= 202002L, "Axino CUDA track requires C++20");
 
 namespace axino {
 
+// Attention (QK^T, softmax, PV and their gradients) runs in fused FP32 kernels in every mode.
 enum class Precision : uint8_t {
     FP32 = 0,   // Reference FP32 cuBLAS GEMMs & FP32 activations
-    BF16 = 1,   // Ampere BF16 Tensor Core GEMMs + BF16 attention probabilities
+    BF16 = 1,   // Ampere BF16 Tensor Core GEMMs
     MXFP6 = 2,  // OCP MXFP6 (E2M3 weights, E3M2 acts/grads + E8M0 block-32) + BF16 Tensor Cores
 };
+
+// Fused attention kernels keep one query/key row per lane and up to 4 channels per lane.
+inline constexpr int kMaxHeadDim = 128;
 
 [[nodiscard]] inline Precision parse_precision(std::string_view s) {
     if (s == "fp32" || s == "f32") {
@@ -97,6 +101,17 @@ struct ParamLayout {
 
 [[nodiscard]] ParamLayout build_param_layout(const Model1MConfig& cfg);
 
+// Training position stored in a resumable checkpoint alongside params, AdamW m/v and the
+// stochastic-rounding RNG. Trainers validate the batch fields before resuming.
+struct CheckpointMeta {
+    uint64_t step = 0;           // completed optimizer steps (index of the next step to run)
+    uint64_t skipped_steps = 0;  // updates skipped because of non-finite loss/gradients
+    uint32_t total_steps = 0;    // --steps of the run (drives the LR schedule)
+    uint32_t micro_batch = 0;
+    uint32_t n_microbatches = 0;
+    uint32_t data_seed = 0;
+};
+
 // Pure C++20 + CUDA (+ cuBLAS Tensor Cores) decoder-only Transformer matching AxionModel.
 // Supports FP32 reference, BF16 Tensor Core, and OCP MXFP6 (E2M3/E3M2 + E8M0) training.
 class Model1M {
@@ -135,14 +150,28 @@ class Model1M {
                                                     int batch_size,
                                                     int seq_len);
 
-    // Global L2 gradient clip + AdamW step; returns pre-clip global grad norm.
-    [[nodiscard]] float adamw_step(float lr,
-                                   float weight_decay,
-                                   float grad_clip,
-                                   int step_1based,
-                                   float beta1 = 0.9f,
-                                   float beta2 = 0.95f,
-                                   float eps = 1e-8f);
+    // Global L2 norm of the accumulated gradients (may be NaN/Inf).
+    [[nodiscard]] float compute_grad_norm();
+
+    // Global L2 gradient clip + AdamW update using a norm from compute_grad_norm().
+    // Returns false and leaves params, m and v untouched when grad_norm is not finite.
+    bool apply_adamw(float grad_norm,
+                     float lr,
+                     float weight_decay,
+                     float grad_clip,
+                     int step_1based,
+                     float beta1 = 0.9f,
+                     float beta2 = 0.95f,
+                     float eps = 1e-8f);
+
+    // compute_grad_norm() + apply_adamw(); returns the pre-clip global grad norm.
+    float adamw_step(float lr,
+                     float weight_decay,
+                     float grad_clip,
+                     int step_1based,
+                     float beta1 = 0.9f,
+                     float beta2 = 0.95f,
+                     float eps = 1e-8f);
 
     // Built-in haloscope: autoregressive temperature + top-k sampling.
     [[nodiscard]] std::vector<uint32_t> sample(std::span<const uint32_t> prompt,
@@ -160,8 +189,16 @@ class Model1M {
     uint64_t load_relic_mxfp6(const std::filesystem::path& path);
     uint64_t load_relic_auto(const std::filesystem::path& path);
 
+    // Durable resumable checkpoint (AXINOCK): FP32 params + AdamW m/v + SR RNG + CheckpointMeta.
+    // Written to `path.tmp`, fsynced, then renamed. Loading requires the same architecture,
+    // seq_len and precision.
+    void save_checkpoint(const std::filesystem::path& path, const CheckpointMeta& meta) const;
+    CheckpointMeta load_checkpoint(const std::filesystem::path& path);
+
     [[nodiscard]] std::vector<float> copy_params_to_host() const;
     [[nodiscard]] std::vector<float> copy_grads_to_host() const;
+    [[nodiscard]] std::vector<float> copy_adam_m_to_host() const;
+    [[nodiscard]] std::vector<float> copy_adam_v_to_host() const;
     void set_params_from_host(std::span<const float> params);
 
   private:
@@ -173,10 +210,10 @@ class Model1M {
         float* q = nullptr;               // [B, H, S, Dh]
         float* k = nullptr;               // [B, H, S, Dh]
         float* v = nullptr;               // [B, H, S, Dh]
-        float* att_p_fp32 = nullptr;      // [B, H, S, S] (FP32 mode)
-        __nv_bfloat16* att_p_bf16 = nullptr;  // [B, H, S, S] (BF16 / MXFP6 modes, 2x smaller)
+        float* lse = nullptr;             // [B, H, S] softmax log-sum-exp (attention is recomputed in backward)
         float* attn_out = nullptr;        // [N, d] (FP32/BF16 modes)
         MxFp6DeviceBuffer attn_out_mx{};  // [N, d] packed MXFP6 E3M2 (MXFP6 mode)
+        __nv_bfloat16* attn_o_bf16 = nullptr;  // [N, d] attention output for dO·O in backward (MXFP6 mode)
         float* x_mid = nullptr;           // [N, d]
         float* rstd2 = nullptr;           // [N]
         float* norm2 = nullptr;           // [N, d] (FP32/BF16 modes)
@@ -258,7 +295,7 @@ class Model1M {
     float* d_dq_ = nullptr;           // [B, H, S, Dh]
     float* d_dk_ = nullptr;           // [B, H, S, Dh]
     float* d_dv_ = nullptr;           // [B, H, S, Dh]
-    float* d_att_ds_ = nullptr;       // [B, H, S, S]
+    float* d_attn_dvec_ = nullptr;    // [B, H, S] rowwise dO·O for the attention backward
     float* d_dmlp_ = nullptr;         // [N, d_ff]
     float* d_dmlp_pre_ = nullptr;     // [N, d_ff]
 };

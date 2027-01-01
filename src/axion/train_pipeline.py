@@ -311,7 +311,7 @@ def main() -> None:
     if args.resume:
         if not args.run_name:
             raise ValueError("--resume requires --run-name")
-        run_dir = Path("runs") / args.run_name
+        run_dir = Path("output/runs") / args.run_name
         run_dir.mkdir(parents=True, exist_ok=True)
         run_name = [args.run_name]
     else:
@@ -319,11 +319,11 @@ def main() -> None:
         run_name = [run_dir.name if run_dir else ""]
         dist.broadcast_object_list(run_name, src=0)
         if rank != 0:
-            run_dir = Path("runs") / run_name[0]
+            run_dir = Path("output/runs") / run_name[0]
             run_dir.mkdir(parents=True, exist_ok=True)
     assert run_dir is not None
 
-    relic_dir = Path("relics") / run_name[0]
+    relic_dir = Path("output/relics") / run_name[0]
     relic_dir.mkdir(parents=True, exist_ok=True)
     if args.resume:
         if args.resume_step is None:

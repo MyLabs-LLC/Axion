@@ -27,17 +27,21 @@ The FineWeb-Edu corpus has an atomic completion manifest. Interrupted preallocat
 
 ## Requirements
 
-- Python 3.11+
+- Python 3.14
 - `uv`
+- C++20 compiler (`g++` on Linux, `clang++` on macOS)
+- CUDA toolkit with `nvcc` for the Axino native track
 - CUDA-capable PyTorch
 - Three RTX 3090-class hosts with passwordless SSH from `oblivion`
 
 Install and test:
 
 ```bash
-uv sync --extra dev
+make install
 uv run pytest -q
 ```
+
+`make install` uses `uv` with Python 3.14, sets up the C++20/CUDA toolchain, and builds the Axino binaries.
 
 ## Data
 
@@ -100,10 +104,10 @@ uv run scripts/run_week_training.py \
 
 Each long run writes:
 
-- `experiments/<run>/architecture.json` and `architecture.md`
-- `runs/<run>/metrics.jsonl`
-- `relics/<run>/stage*-step*.pt` with model and optimizer state
-- `experiments/<run>/final_score.json`
+- `output/experiments/<run>/architecture.json` and `architecture.md`
+- `output/runs/<run>/metrics.jsonl`
+- `output/relics/<run>/stage*-step*.pt` with model and optimizer state
+- `output/experiments/<run>/final_score.json`
 
 ## MLflow
 
@@ -111,8 +115,8 @@ Start the local UI from the repository root:
 
 ```bash
 uv run mlflow server \
-  --backend-store-uri sqlite:///mlflow.db \
-  --default-artifact-root ./mlartifacts \
+  --backend-store-uri sqlite:///output/mlflow.db \
+  --default-artifact-root ./output/mlartifacts \
   --host 0.0.0.0 --port 5000
 ```
 
@@ -142,22 +146,22 @@ Three-node launch:
 Merge and test a completed distributed checkpoint:
 
 ```bash
-uv run scripts/merge_ckpt.py relics/<run> --config configs/axion_250m.yaml
-uv run scripts/evaluate_relic.py relics/<run>/merged.pt \
+uv run scripts/merge_ckpt.py output/relics/<run> --config configs/axion_250m.yaml
+uv run scripts/evaluate_relic.py output/relics/<run>/merged.pt \
   --config configs/axion_250m.yaml --batches 4
-uv run scripts/haloscope.py relics/<run>/merged.pt --prompt "The universe"
+uv run scripts/haloscope.py output/relics/<run>/merged.pt --prompt "The universe"
 ```
 
 Run the full zero-shot external benchmark suite with the pinned harness version:
 
 ```bash
 uv run --with lm-eval==0.4.12 scripts/evaluate_benchmarks.py \
-  --relic relics/<run>/merged.pt \
+  --relic output/relics/<run>/merged.pt \
   --config configs/axion_250m.yaml \
   --tokenizer data/tokenizer/axion16k.model \
   --tasks hellaswag arc_easy piqa winogrande lambada_openai wikitext \
   --batch-size 32 \
-  --out reports/axion_250m_benchmarks.json
+  --out output/reports/axion_250m_benchmarks.json
 ```
 
 Use `--limit 2` for a six-task smoke before a full evaluation.
@@ -174,7 +178,7 @@ uv run --extra export scripts/export_hf.py \
 
 The exporter collects the three stage shards when needed, verifies the
 checkpoint contract, and writes BF16 SafeTensors plus custom Transformers and
-tokenizer files under `hf_export/`. The active training process is not changed.
+tokenizer files under `output/hf_export/`. The active training process is not changed.
 See the generated model card for Transformers, vLLM, and Hugging Face upload
 commands.
 

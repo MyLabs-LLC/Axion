@@ -92,6 +92,10 @@ __host__ __device__ __forceinline__ uint32_t mx_hash32(uint32_t x) {
     return x ^ (x >> 16);
 }
 
+// OCP E8M0 reserves 0xFF for NaN. A block whose max_abs is NaN or Inf gets this scale,
+// so every element of the block dequantizes to NaN instead of silently becoming zero.
+inline constexpr uint8_t kE8M0Nan = 255u;
+
 // Compute OCP E8M0 shared exponent byte for a block's max_abs.
 // scale = 2^(e8m0 - 127), inv_scale = 2^(127 - e8m0) (exact FP32 powers of two).
 __host__ __device__ __forceinline__ uint8_t compute_e8m0_scale(float max_abs, Fp6Format fmt) {
@@ -103,7 +107,8 @@ __host__ __device__ __forceinline__ uint8_t compute_e8m0_scale(float max_abs, Fp
         return 127u;
     }
     if (biased_exp == 255) {
-        return 254u;
+        // NaN or Inf in the block: propagate as E8M0 NaN.
+        return kE8M0Nan;
     }
     const int unbiased = biased_exp - 127;
     int e8m0 = (unbiased - emax) + 127;
@@ -116,11 +121,24 @@ __host__ __device__ __forceinline__ uint8_t compute_e8m0_scale(float max_abs, Fp
 }
 
 __host__ __device__ __forceinline__ float e8m0_to_scale(uint8_t e8m0) {
+    if (e8m0 == kE8M0Nan) {
+        return u32_as_float(0x7FC00000u);  // quiet NaN
+    }
     return u32_as_float(static_cast<uint32_t>(e8m0) << 23);
 }
 
 __host__ __device__ __forceinline__ float e8m0_to_inv_scale(uint8_t e8m0) {
+    if (e8m0 == kE8M0Nan) {
+        return u32_as_float(0x7FC00000u);  // quiet NaN
+    }
     return u32_as_float(static_cast<uint32_t>(254u - static_cast<uint32_t>(e8m0)) << 23);
+}
+
+// Block max(|x|) contribution that treats NaN as +Inf, so a NaN anywhere in a block
+// reaches compute_e8m0_scale (plain `a > max` comparisons silently drop NaN).
+__host__ __device__ __forceinline__ float mx_abs_for_max(float v) {
+    const uint32_t mag = float_as_u32(v) & 0x7FFFFFFFu;
+    return u32_as_float(mag > 0x7F800000u ? 0x7F800000u : mag);
 }
 
 __host__ __device__ __forceinline__ float fp6_e2m3_decode(uint8_t code) {
@@ -355,7 +373,7 @@ inline void mxfp6_pack_host(std::span<const float> src,
         for (int i = 0; i < kMxBlockSize; ++i) {
             const size_t idx = base + static_cast<size_t>(i);
             if (idx < n) {
-                const float a = std::fabs(src[idx]);
+                const float a = mx_abs_for_max(src[idx]);
                 if (a > max_abs) {
                     max_abs = a;
                 }
@@ -438,7 +456,7 @@ inline void mxfp6_quant_dequant_host(std::span<const float> src,
         for (int i = 0; i < kMxBlockSize; ++i) {
             const size_t idx = base + static_cast<size_t>(i);
             if (idx < n) {
-                const float a = std::fabs(src[idx]);
+                const float a = mx_abs_for_max(src[idx]);
                 if (a > max_abs) {
                     max_abs = a;
                 }
@@ -498,7 +516,8 @@ __global__ void mxfp6_quantize_pack_kernel(const float* __restrict__ src,
     const float val = (idx < n_elems) ? src[idx] : 0.0f;
 
     // Warp-level max(|val|) reduction using shuffle intrinsics (zero shared memory needed).
-    float max_abs = fabsf(val);
+    // NaN counts as +Inf so every lane agrees on the (NaN) block scale.
+    float max_abs = mx_abs_for_max(val);
     for (int offset = 16; offset > 0; offset >>= 1) {
         const float other = __shfl_xor_sync(0xFFFFFFFFu, max_abs, offset);
         if (other > max_abs) {

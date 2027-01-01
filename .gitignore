@@ -217,9 +217,17 @@ __marimo__/
 # Streamlit
 .streamlit/secrets.toml
 
-# AXION local/generated artifacts
-cuda/build/
+# Corpora and tokenizers stay outside output/ so output/ can be deleted safely
 data/
+
+# Unversioned run artifacts: checkpoints, metrics, reports, builds
+output/
+
+# Legacy generated locations, kept ignored if anything is left behind
+cuda/build/
+cuda/runs/
+cuda/reports/
+cuda/relics/
 runs/
 relics/
 experiments/
@@ -232,7 +240,7 @@ mlflow.db-*
 *.sqlite
 *.sqlite-*
 
-# AXION model/checkpoint artifacts
+# AXION model/checkpoint/tokenizer/dataset artifacts
 *.pt
 *.pth
 *.ckpt
@@ -252,6 +260,14 @@ mlflow.db-*
 *.npy
 *.npz
 *.memmap
+*.axino
+*.axinock
+*.model
+*.vocab
+*.parquet
+*.arrow
+*.jsonl
+*.progress.json
 
 # Large bundles and local backup copies
 *.tar

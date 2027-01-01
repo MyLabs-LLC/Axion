@@ -11,7 +11,7 @@ REPO_ROOT="$(cd "${CUDA_DIR}/.." && pwd)"
 
 SESSION="axino-ladder"
 RUNG="all"
-REGIME="chinchilla"    # chinchilla (20x, 2.6B corpus) | overtrain (50x, 6.5B corpus)
+REGIME="chinchilla"    # smoke (2x) | chinchilla (20x) | overtrain (50x) | supertrain (100x) | all
 SWEEP_DEPTH=0
 ATTACH=0
 NO_TMUX=0
@@ -21,12 +21,19 @@ DATA_PATH=""
 META_PATH=""
 UV_BIN="${AXION_UV:-$(command -v uv 2>/dev/null || echo "${HOME}/.local/bin/uv")}"
 
+if [[ -f "${REPO_ROOT}/.env" ]]; then
+    set -a
+    # shellcheck disable=SC1091
+    source "${REPO_ROOT}/.env"
+    set +a
+fi
+
 usage() {
     cat <<EOF
 Usage: $0 [options]
   --session NAME      tmux session name (default: axino-ladder)
   --rung RUNG         1m|2m|4m|8m|16m|32m|64m|128m|all (default: all)
-  --regime MODE       chinchilla (20x, 2.6B corpus) | overtrain (50x, 6.5B corpus) (default: chinchilla)
+  --regime MODE       smoke (2x) | chinchilla (20x) | overtrain (50x) | supertrain (100x) | all (default: chinchilla)
   --sweep-depth       Also sweep shallow/balanced/deep layer configs at each rung
   --train-tokens N    Override FineWeb-Edu train token count
   --val-tokens N      Held-out tail validation tokens (default: 10000000)
@@ -54,31 +61,22 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
+case "${REGIME}" in
+    smoke|chinchilla|overtrain|supertrain|all) ;;
+    *) echo "Unknown --regime: ${REGIME}" >&2; usage; exit 2 ;;
+esac
+
 if [[ -z "${TRAIN_TOKENS}" ]]; then
-    if [[ "${REGIME}" == "overtrain" ]]; then
-        TRAIN_TOKENS=6500000000
-    else
-        TRAIN_TOKENS=2600000000
-    fi
+    TRAIN_TOKENS=0
 fi
 
-TOTAL_TOKENS=$(( TRAIN_TOKENS + VAL_TOKENS ))
-
-if [[ -z "${DATA_PATH}" ]]; then
-    if [[ "${REGIME}" == "overtrain" ]]; then
-        DATA_PATH="data/fineweb_edu_6.5B_axion4k.bin"
-        META_PATH="data/meta_6.5b_axion4k.json"
-    else
-        DATA_PATH="data/fineweb_edu_2.6B_axion4k.bin"
-        META_PATH="data/meta_2.6b_axion4k.json"
-    fi
-elif [[ -z "${META_PATH}" ]]; then
+if [[ -n "${DATA_PATH}" && -z "${META_PATH}" ]]; then
     META_PATH="${DATA_PATH%.bin}.meta.json"
 fi
 
 TOKENIZER_MODEL="data/tokenizer/axion4k.model"
 TOKENIZER_VOCAB="data/tokenizer/axion4k.vocab"
-REPORT_DIR="${CUDA_DIR}/reports"
+REPORT_DIR="${REPO_ROOT}/output/cuda/reports"
 OUT_JSONL="${REPORT_DIR}/scaling_ladder.jsonl"
 LOG_FILE="${REPORT_DIR}/${SESSION}.log"
 
@@ -93,37 +91,20 @@ run_pipeline() {
     if [[ -f "${TOKENIZER_MODEL}" && -f "${TOKENIZER_VOCAB}" ]]; then
         echo "Tokenizer already exists: ${TOKENIZER_MODEL}"
     else
-        "${UV_BIN}" run scripts/train_tokenizer.py \
+        "${UV_BIN}" run --python 3.14 scripts/train_tokenizer.py \
             --out-dir data/tokenizer \
             --prefix axion4k \
             --vocab-size 4096
     fi
 
-    echo "=== [3/4] Preparing FineWeb-Edu corpus (${DATA_PATH}, total=${TOTAL_TOKENS}) ==="
-    local expected_bytes=$(( TOTAL_TOKENS * 2 ))
-    local actual_bytes=0
-    if [[ -f "${DATA_PATH}" ]]; then
-        actual_bytes="$(stat -c%s "${DATA_PATH}")"
-    fi
-
-    if [[ -f "${DATA_PATH}" && -f "${META_PATH}" && "${actual_bytes}" -eq "${expected_bytes}" ]]; then
-        echo "Corpus already complete and verified: ${DATA_PATH} (${actual_bytes} bytes)"
+    echo "=== [3/4] Preparing per-rung FineWeb-Edu corpora (regime=${REGIME}, rung=${RUNG}, val=${VAL_TOKENS}) ==="
+    if [[ -n "${DATA_PATH}" ]]; then
+        echo "Using explicit corpus override: ${DATA_PATH}"
     else
-        local prep_cmd=(
-            "${UV_BIN}" run scripts/prepare_data.py
-            --tokens "${TOTAL_TOKENS}"
-            --train-tokens "${TRAIN_TOKENS}"
+        "${UV_BIN}" run --python 3.14 scripts/prepare_rung_corpora.py \
+            --regime "${REGIME}" \
+            --rung "${RUNG}" \
             --val-tokens "${VAL_TOKENS}"
-            --dataset-prefix sample/10BT/
-            --out "${DATA_PATH}"
-            --tokenizer "${TOKENIZER_MODEL}"
-            --meta "${META_PATH}"
-        )
-        if [[ -f "${DATA_PATH}.progress.json" ]]; then
-            echo "Found interrupted progress manifest (${DATA_PATH}.progress.json); resuming..."
-            prep_cmd+=(--resume)
-        fi
-        "${prep_cmd[@]}"
     fi
 
     echo "=== [4/4] Running Axino scaling regression (rung=${RUNG}, regime=${REGIME}, sweep_depth=${SWEEP_DEPTH}) ==="
@@ -131,11 +112,13 @@ run_pipeline() {
         "${SCRIPT_DIR}/run_scaling_ladder.sh"
         --rung "${RUNG}"
         --regime "${REGIME}"
-        --data "${DATA_PATH}"
         --val-tokens "${VAL_TOKENS}"
         --vocab "${TOKENIZER_VOCAB}"
         --out-jsonl "${OUT_JSONL}"
     )
+    if [[ -n "${DATA_PATH}" ]]; then
+        ladder_cmd+=(--data "${DATA_PATH}")
+    fi
     if [[ "${SWEEP_DEPTH}" -eq 1 ]]; then
         ladder_cmd+=(--sweep-depth)
     fi
@@ -171,11 +154,14 @@ INNER_ARGS=(
     --session "${SESSION}"
     --rung "${RUNG}"
     --regime "${REGIME}"
-    --train-tokens "${TRAIN_TOKENS}"
     --val-tokens "${VAL_TOKENS}"
-    --data "${DATA_PATH}"
-    --meta "${META_PATH}"
 )
+if [[ -n "${DATA_PATH}" ]]; then
+    INNER_ARGS+=(--data "${DATA_PATH}")
+fi
+if [[ -n "${META_PATH}" ]]; then
+    INNER_ARGS+=(--meta "${META_PATH}")
+fi
 if [[ "${SWEEP_DEPTH}" -eq 1 ]]; then
     INNER_ARGS+=(--sweep-depth)
 fi
@@ -186,7 +172,7 @@ tmux new-session -d -s "${SESSION}" -c "${REPO_ROOT}" "bash -lc '${CMD_STR}; ech
 echo "Launched tmux session '${SESSION}'."
 echo "  Attach : tmux attach -t ${SESSION}"
 echo "  Logs   : tail -f ${LOG_FILE}"
-echo "  Table  : ./cuda/build/axino-bench --show-table ${OUT_JSONL}"
+echo "  Table  : ./output/cuda/build/axino-bench --show-table ${OUT_JSONL}"
 
 if [[ "${ATTACH}" -eq 1 ]]; then
     exec tmux attach -t "${SESSION}"

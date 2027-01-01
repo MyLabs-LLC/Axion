@@ -41,7 +41,7 @@ struct BenchConfig {
     std::string dtype = "uint16";
     size_t val_tokens = 0;
     std::string vocab_path;
-    std::string out_jsonl = "reports/scaling_ladder.jsonl";
+    std::string out_jsonl = "output/cuda/reports/scaling_ladder.jsonl";
     std::string show_table_path;
     uint64_t trained_tokens = 0;
     int val_seqs = 8;
@@ -198,7 +198,7 @@ BenchConfig parse_args(int argc, char** argv) {
                 "  --prefill-len N       Prefill prompt length for TTFT benchmark (default: 64)\n"
                 "  --decode-tokens N     KV-cached decode tokens for CPU tok/s (default: 128)\n"
                 "  --threads N           OpenMP threads (default: all cores)\n"
-                "  --out-jsonl PATH      Append JSONL benchmark row (default: reports/scaling_ladder.jsonl)\n"
+                "  --out-jsonl PATH      Append JSONL benchmark row (default: output/cuda/reports/scaling_ladder.jsonl)\n"
                 "  --show-table PATH     Print Markdown table from existing benchmark JSONL and exit\n",
                 argv[0]);
             std::exit(EXIT_SUCCESS);

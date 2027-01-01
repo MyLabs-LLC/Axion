@@ -12,7 +12,9 @@
 #include <limits>
 #include <numeric>
 #include <random>
+#include <span>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 namespace axino {
@@ -160,6 +162,18 @@ __global__ void adamw_step_kernel(float* __restrict__ w,
     w[i] = wi;
 }
 
+// Token IDs select W rows/columns; reject anything outside [0, vocab_size) before the kernel.
+void check_bigram_tokens(std::span<const uint32_t> h_x, std::span<const uint32_t> h_y, int vocab_size) {
+    const auto v = static_cast<uint32_t>(vocab_size);
+    for (size_t i = 0; i < h_x.size(); ++i) {
+        if (h_x[i] >= v || h_y[i] >= v) {
+            throw std::invalid_argument("bigram token id at index " + std::to_string(i) + " (" +
+                                        std::to_string(h_x[i]) + " -> " + std::to_string(h_y[i]) +
+                                        ") is >= vocab_size " + std::to_string(vocab_size));
+        }
+    }
+}
+
 }  // namespace
 
 ModelBigram::ModelBigram(int vocab_size, int max_batch_tokens, uint32_t seed)
@@ -216,6 +230,7 @@ float ModelBigram::forward_backward(std::span<const uint32_t> h_x,
         h_x.size() > static_cast<size_t>(max_batch_tokens_)) {
         throw std::invalid_argument("invalid batch size for ModelBigram::forward_backward");
     }
+    check_bigram_tokens(h_x, h_y, vocab_size_);
     const int n_tokens = static_cast<int>(h_x.size());
     CUDA_CHECK(cudaMemcpy(d_x_, h_x.data(), h_x.size_bytes(), cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaMemcpy(d_y_, h_y.data(), h_y.size_bytes(), cudaMemcpyHostToDevice));
@@ -240,6 +255,7 @@ float ModelBigram::eval_loss(std::span<const uint32_t> h_x, std::span<const uint
         h_x.size() > static_cast<size_t>(max_batch_tokens_)) {
         throw std::invalid_argument("invalid batch size for ModelBigram::eval_loss");
     }
+    check_bigram_tokens(h_x, h_y, vocab_size_);
     const int n_tokens = static_cast<int>(h_x.size());
     CUDA_CHECK(cudaMemcpy(d_x_, h_x.data(), h_x.size_bytes(), cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaMemcpy(d_y_, h_y.data(), h_y.size_bytes(), cudaMemcpyHostToDevice));

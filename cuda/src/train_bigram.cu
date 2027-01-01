@@ -72,6 +72,7 @@ BigramTrainConfig parse_args(int argc, char** argv) {
                 "  --min-lr FLOAT       Minimum cosine LR (default: 0.003)\n"
                 "  --warmup-steps N     Linear warmup steps (default: 20)\n"
                 "  --eval-every N       Eval interval (default: 50)\n"
+                "  --val-batches N      Validation batches per eval (default: 4)\n"
                 "  --sample-tokens N    Haloscope sample length after training (default: 120)\n"
                 "  --seed N             Seed (default: 1337)\n"
                 "  --run-name NAME      Run name (default: axino-bigram-smoke)\n",
@@ -99,6 +100,8 @@ BigramTrainConfig parse_args(int argc, char** argv) {
             cfg.warmup_steps = std::stoi(need(i, a));
         } else if (a == "--eval-every") {
             cfg.eval_every = std::stoi(need(i, a));
+        } else if (a == "--val-batches") {
+            cfg.val_batches = std::stoi(need(i, a));
         } else if (a == "--sample-tokens") {
             cfg.sample_tokens = std::stoi(need(i, a));
         } else if (a == "--seed") {
@@ -108,6 +111,10 @@ BigramTrainConfig parse_args(int argc, char** argv) {
         } else {
             throw std::invalid_argument("unknown flag: " + std::string(a));
         }
+    }
+    if (cfg.steps <= 0 || cfg.batch_tokens <= 0 || cfg.val_batches <= 0 || cfg.eval_every < 0) {
+        throw std::invalid_argument(
+            "--steps, --batch-tokens and --val-batches must be > 0; --eval-every must be >= 0");
     }
     return cfg;
 }
@@ -135,8 +142,8 @@ int main(int argc, char** argv) {
             cfg.batch_tokens,
             cfg.steps);
 
-        const std::filesystem::path run_dir = std::filesystem::path("runs") / cfg.run_name;
-        const std::filesystem::path relic_dir = std::filesystem::path("relics") / cfg.run_name;
+        const std::filesystem::path run_dir = std::filesystem::path("output/runs") / cfg.run_name;
+        const std::filesystem::path relic_dir = std::filesystem::path("output/relics") / cfg.run_name;
         model.save_relic(relic_dir / "relic-0-PQ.bin", 0);
 
         axino::JsonlLogger logger(run_dir);
@@ -155,7 +162,7 @@ int main(int argc, char** argv) {
             const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
             const double tok_s = ms > 0.0 ? (static_cast<double>(cfg.batch_tokens) / (ms / 1000.0)) : 0.0;
 
-            logger.log(axino::StepMetrics{
+            axino::StepMetrics metrics{
                 .step = step,
                 .optimizer_step = step + 1,
                 .loss = static_cast<double>(loss),
@@ -164,7 +171,22 @@ int main(int argc, char** argv) {
                 .lr = static_cast<double>(lr),
                 .step_ms = ms,
                 .samples_per_s = tok_s,
-            });
+            };
+            logger.check(metrics);
+
+            if (cfg.eval_every > 0 && corpus.val_tokens() > static_cast<size_t>(cfg.batch_tokens + 1) &&
+                ((step + 1) % cfg.eval_every == 0 || step + 1 == cfg.steps)) {
+                double val_sum = 0.0;
+                for (int b = 0; b < cfg.val_batches; ++b) {
+                    corpus.batch_for_step(b, 0, 1, 1, cfg.batch_tokens, cfg.seed, true, h_x, h_y);
+                    val_sum += static_cast<double>(model.eval_loss(h_x, h_y));
+                }
+                const double val_ce = val_sum / static_cast<double>(cfg.val_batches);
+                metrics.val_loss = val_ce;
+                metrics.val_ppl = std::exp(std::min(20.0, val_ce));
+                std::printf("  [val] step=%d val_ce=%.4f val_ppl=%.2f\n", step + 1, val_ce, *metrics.val_ppl);
+            }
+            logger.write(metrics);
 
             if (step == 0 || (step + 1) % 25 == 0 || step + 1 == cfg.steps) {
                 std::printf("step=%4d/%d loss=%.4f ppl=%.2f grad_norm=%.4f lr=%.5f tok/s=%.0f\n",
@@ -175,20 +197,6 @@ int main(int argc, char** argv) {
                             grad_norm,
                             lr,
                             tok_s);
-            }
-
-            if (cfg.eval_every > 0 && corpus.val_tokens() > static_cast<size_t>(cfg.batch_tokens + 1) &&
-                ((step + 1) % cfg.eval_every == 0 || step + 1 == cfg.steps)) {
-                double val_sum = 0.0;
-                for (int b = 0; b < cfg.val_batches; ++b) {
-                    corpus.batch_for_step(b, 0, 1, 1, cfg.batch_tokens, cfg.seed, true, h_x, h_y);
-                    val_sum += static_cast<double>(model.eval_loss(h_x, h_y));
-                }
-                const double val_ce = val_sum / static_cast<double>(cfg.val_batches);
-                std::printf("  [val] step=%d val_ce=%.4f val_ppl=%.2f\n",
-                            step + 1,
-                            val_ce,
-                            std::exp(std::min(20.0, val_ce)));
             }
         }
 

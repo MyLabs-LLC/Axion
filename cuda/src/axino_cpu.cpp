@@ -167,8 +167,8 @@ int run_1p_cpu(const CpuCliConfig& cfg, int n_threads) {
     }
     std::printf("Axino CPU (%d threads): model=axino-1p params=1 samples=%d steps=%d\n",
                 n_threads, cfg.samples_1p, cfg.steps);
-    axino::save_relic_1p(std::filesystem::path("relics") / cfg.run_name / "relic-0-PQ.bin", 0, model.weight());
-    axino::JsonlLogger logger(std::filesystem::path("runs") / cfg.run_name);
+    axino::save_relic_1p(std::filesystem::path("output/relics") / cfg.run_name / "relic-0-PQ.bin", 0, model.weight());
+    axino::JsonlLogger logger(std::filesystem::path("output/runs") / cfg.run_name);
 
     for (int step = 0; step < cfg.steps; ++step) {
         model.generate_synthetic_batch(3.14159f, cfg.seed, step);
@@ -189,7 +189,7 @@ int run_1p_cpu(const CpuCliConfig& cfg, int n_threads) {
                         step + 1, cfg.steps, res.loss, res.weight, res.step_ms, sps);
         }
     }
-    axino::save_relic_1p(std::filesystem::path("relics") / cfg.run_name / "final.bin",
+    axino::save_relic_1p(std::filesystem::path("output/relics") / cfg.run_name / "final.bin",
                          static_cast<uint64_t>(cfg.steps), model.weight());
     return 0;
 }
@@ -204,8 +204,8 @@ int run_bigram_cpu(const CpuCliConfig& cfg, int n_threads) {
     std::printf("Axino CPU (%d threads): model=axino-bigram params=%zu vocab=%d batch=%d steps=%d\n",
                 n_threads, model.parameter_count(), cfg.m1m.vocab_size, cfg.batch_tokens_bg, cfg.steps);
 
-    const std::filesystem::path relic_dir = std::filesystem::path("relics") / cfg.run_name;
-    axino::JsonlLogger logger(std::filesystem::path("runs") / cfg.run_name);
+    const std::filesystem::path relic_dir = std::filesystem::path("output/relics") / cfg.run_name;
+    axino::JsonlLogger logger(std::filesystem::path("output/runs") / cfg.run_name);
     std::vector<uint32_t> x(static_cast<size_t>(cfg.batch_tokens_bg));
     std::vector<uint32_t> y(static_cast<size_t>(cfg.batch_tokens_bg));
 
@@ -275,7 +275,7 @@ int run_1m_cpu(const CpuCliConfig& cfg, int n_threads) {
 
     if (!cfg.sample_only) {
         axino::TokenSource corpus(cfg.data_path, cfg.m1m.vocab_size, dtype, cfg.val_tokens, cfg.allow_synthetic);
-        const std::filesystem::path relic_dir = std::filesystem::path("relics") / cfg.run_name;
+        const std::filesystem::path relic_dir = std::filesystem::path("output/relics") / cfg.run_name;
         const bool is_mx = (cfg.m1m.precision == axino::cpu::CpuPrecision::MXFP6);
         if (is_mx) {
             model.save_relic_mxfp6(relic_dir / "relic-0-PQ-mxfp6.bin", 0);
@@ -283,7 +283,7 @@ int run_1m_cpu(const CpuCliConfig& cfg, int n_threads) {
             model.save_relic(relic_dir / "relic-0-PQ.bin", 0);
         }
 
-        axino::JsonlLogger logger(std::filesystem::path("runs") / cfg.run_name);
+        axino::JsonlLogger logger(std::filesystem::path("output/runs") / cfg.run_name);
         const size_t mb_toks = static_cast<size_t>(cfg.micro_batch) * cfg.m1m.seq_len;
         std::vector<uint32_t> x(mb_toks), y(mb_toks);
         const float grad_scale = 1.0f / static_cast<float>(cfg.n_microbatches);

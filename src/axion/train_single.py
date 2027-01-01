@@ -27,7 +27,7 @@ def main() -> None:
     model = AxionModel(cfg.model).to(device)
     source = TokenSource(cfg.data, cfg.model)
     run_dir = new_run_dir()
-    relic_dir = Path("relics") / run_dir.name
+    relic_dir = Path("output/relics") / run_dir.name
     relic_dir.mkdir(parents=True, exist_ok=True)
     torch.save({"model": model.state_dict(), "config": json.dumps(args.config)}, relic_dir / "relic-0-PQ.pt")
     optimizer = torch.optim.AdamW(

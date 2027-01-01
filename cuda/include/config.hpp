@@ -25,8 +25,8 @@ struct TrainConfig {
     int vocab_size = 4096;           // token vocab size (used to normalize FineWeb-Edu tokens)
     size_t val_tokens = 0;           // held-out validation tokens at tail of memmap
     std::string run_name = "axino-1p-smoke";
-    std::string runs_root = "runs";
-    std::string relics_root = "relics";
+    std::string runs_root = "output/runs";
+    std::string relics_root = "output/relics";
 };
 
 inline void print_usage(std::string_view argv0) {

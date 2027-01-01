@@ -10,6 +10,8 @@ import pyarrow.parquet as pq
 import sentencepiece as spm
 from huggingface_hub import hf_hub_download, list_repo_files
 
+from _bootstrap import load_repo_env, resolve_repo_path
+
 
 DATASET_REPO = "HuggingFaceFW/fineweb-edu"
 DATASET_PREFIX = "sample/10BT/"
@@ -48,23 +50,27 @@ def write_sample(path: Path, max_bytes: int) -> int:
     return written
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--out-dir", default="data/tokenizer")
-    parser.add_argument("--prefix", default="axion4k")
-    parser.add_argument("--vocab-size", type=int, default=4096)
-    parser.add_argument("--sample-bytes", type=int, default=500_000_000)
-    args = parser.parse_args()
+def train_tokenizer(
+    out_dir: Path,
+    prefix: str = "axion4k",
+    vocab_size: int = 4096,
+    sample_bytes: int = 500_000_000,
+    force: bool = False,
+) -> Path:
+    model_path = out_dir / f"{prefix}.model"
+    vocab_path = out_dir / f"{prefix}.vocab"
+    if not force and model_path.exists() and vocab_path.exists():
+        print(f"tokenizer already exists: {model_path}", flush=True)
+        return model_path
 
-    out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="axion-tokenizer-") as tmp:
         sample_path = Path(tmp) / "fineweb_edu_sample.txt"
-        written = write_sample(sample_path, args.sample_bytes)
+        written = write_sample(sample_path, sample_bytes)
         spm.SentencePieceTrainer.train(
             input=str(sample_path),
-            model_prefix=str(out_dir / args.prefix),
-            vocab_size=args.vocab_size,
+            model_prefix=str(out_dir / prefix),
+            vocab_size=vocab_size,
             model_type="bpe",
             character_coverage=0.9995,
             byte_fallback=True,
@@ -75,7 +81,29 @@ def main() -> None:
             input_sentence_size=5_000_000,
             shuffle_input_sentence=True,
         )
-    print(f"wrote {out_dir / (args.prefix + '.model')} from {written} FineWeb-Edu bytes")
+    print(f"wrote {model_path} from {written} FineWeb-Edu bytes", flush=True)
+    return model_path
+
+
+def main() -> None:
+    load_repo_env()
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--out-dir", default="data/tokenizer")
+    parser.add_argument("--prefix", default="axion4k")
+    parser.add_argument("--vocab-size", type=int, default=4096)
+    parser.add_argument("--sample-bytes", type=int, default=500_000_000)
+    parser.add_argument("--force", action="store_true")
+    args = parser.parse_args()
+
+    out_dir = resolve_repo_path(args.out_dir)
+    assert out_dir is not None
+    train_tokenizer(
+        out_dir,
+        prefix=args.prefix,
+        vocab_size=args.vocab_size,
+        sample_bytes=args.sample_bytes,
+        force=args.force,
+    )
 
 
 if __name__ == "__main__":

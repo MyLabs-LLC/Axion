@@ -229,7 +229,7 @@ def main() -> None:
     parser.add_argument("--batch-size", type=int, default=16)
     parser.add_argument("--precision", choices=("bf16", "fp32"), default="bf16")
     parser.add_argument("--limit", type=float, default=None)
-    parser.add_argument("--out", default="reports/axion_250m_benchmarks.json")
+    parser.add_argument("--out", default="output/reports/axion_250m_benchmarks.json")
     args = parser.parse_args()
 
     if args.limit is not None and args.limit <= 0:

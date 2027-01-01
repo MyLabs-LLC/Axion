@@ -103,6 +103,15 @@ void test_three_target_export_and_kv_cache_parity() {
     const auto tok_intel = intel_gen.generate(prompt, 10, 0.8f, 16, 1337u);
     expect(tok_cuda == tok_intel, "CUDA and Intel CPU KV-cached generation must produce identical tokens");
 
+    // 5. Out-of-range token IDs must be rejected instead of silently wrapping with modulo.
+    bool caught = false;
+    try {
+        (void)cuda_gen.forward_token(static_cast<uint32_t>(cfg.vocab_size), 0);
+    } catch (const std::invalid_argument&) {
+        caught = true;
+    }
+    expect(caught, "CUDA inference must reject token ids >= vocab_size");
+
     std::filesystem::remove_all(tmp);
 }
 

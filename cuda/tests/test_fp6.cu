@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
+#include <limits>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -131,6 +132,68 @@ void test_gpu_vs_cpu_mxfp6_pack_unpack_exact_parity() {
     verify_format(axino::Fp6Format::E3M2);
 }
 
+void test_nan_and_inf_blocks_propagate_as_nan() {
+    // Block 0 finite, block 1 holds one NaN, block 2 holds one +Inf. The bad blocks must dequantize
+    // to NaN everywhere (E8M0 0xFF) instead of silently collapsing to zeros; block 0 is untouched.
+    constexpr size_t kN = 96;
+    std::vector<float> h_src(kN);
+    for (size_t i = 0; i < kN; ++i) {
+        h_src[i] = 0.01f * static_cast<float>(i) - 0.3f;
+    }
+    h_src[40] = std::numeric_limits<float>::quiet_NaN();
+    h_src[77] = std::numeric_limits<float>::infinity();
+
+    auto check_blocks = [&](const std::vector<uint8_t>& scales, const std::vector<float>& deq, const char* who) {
+        expect(scales.size() == 3 && scales[0] != axino::kE8M0Nan && scales[1] == axino::kE8M0Nan &&
+                   scales[2] == axino::kE8M0Nan,
+               who);
+        for (size_t i = 0; i < kN; ++i) {
+            const bool bad_block = i >= 32;
+            expect(bad_block ? std::isnan(deq[i]) : std::isfinite(deq[i]), who);
+        }
+    };
+
+    for (const auto fmt : {axino::Fp6Format::E2M3, axino::Fp6Format::E3M2}) {
+        std::vector<uint8_t> data, scales;
+        std::vector<float> deq;
+        axino::mxfp6_pack_host(h_src, fmt, data, scales);
+        axino::mxfp6_unpack_host(data, scales, kN, fmt, deq);
+        check_blocks(scales, deq, "CPU MXFP6 pack must mark NaN/Inf blocks with E8M0 NaN");
+
+        axino::MxFp6HostBuffer packed;
+        axino::mxfp6_quant_dequant_host(h_src, fmt, deq, &packed);
+        check_blocks(packed.scales, deq, "CPU MXFP6 quant-dequant must propagate NaN/Inf blocks");
+    }
+
+    float* d_src = nullptr;
+    float* d_out = nullptr;
+    __nv_bfloat16* d_bf16 = nullptr;
+    axino::MxFp6DeviceBuffer d_buf{};
+    CUDA_CHECK(cudaMalloc(&d_src, kN * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_out, kN * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_bf16, kN * sizeof(__nv_bfloat16)));
+    d_buf.allocate(kN);
+    CUDA_CHECK(cudaMemcpy(d_src, h_src.data(), kN * sizeof(float), cudaMemcpyHostToDevice));
+    axino::launch_mxfp6_quantize_pack<axino::Fp6Format::E3M2>(
+        d_src, d_buf.d_data, d_buf.d_scales, d_bf16, kN, /*stochastic=*/true, 7u);
+    axino::launch_mxfp6_unpack<axino::Fp6Format::E3M2, float>(d_buf.d_data, d_buf.d_scales, d_out, kN);
+    std::vector<uint8_t> gpu_scales(3);
+    std::vector<float> gpu_deq(kN);
+    std::vector<__nv_bfloat16> gpu_bf16(kN);
+    CUDA_CHECK(cudaMemcpy(gpu_scales.data(), d_buf.d_scales, 3, cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(gpu_deq.data(), d_out, kN * sizeof(float), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(gpu_bf16.data(), d_bf16, kN * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+    check_blocks(gpu_scales, gpu_deq, "GPU MXFP6 pack must mark NaN/Inf blocks with E8M0 NaN");
+    for (size_t i = 0; i < kN; ++i) {
+        const float f = __bfloat162float(gpu_bf16[i]);
+        expect(i >= 32 ? std::isnan(f) : std::isfinite(f), "GPU BF16 GEMM operand must carry NaN blocks");
+    }
+    d_buf.free();
+    cudaFree(d_bf16);
+    cudaFree(d_out);
+    cudaFree(d_src);
+}
+
 void test_stochastic_rounding_is_unbiased() {
     // Value 1.37f lies between E3M2 representable 1.25f and 1.50f (p_up = 0.48).
     constexpr int kTrials = 40000;
@@ -224,6 +287,7 @@ int main() {
         axino::print_device_banner(0);
         test_all_64_fp6_codes_and_rne_ties();
         test_gpu_vs_cpu_mxfp6_pack_unpack_exact_parity();
+        test_nan_and_inf_blocks_propagate_as_nan();
         test_stochastic_rounding_is_unbiased();
         test_mxfp6_reduces_vram_trains_and_packs_relics();
         std::printf("ALL AXINO MXFP6 CUDA TESTS PASSED\n");

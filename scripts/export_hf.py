@@ -152,7 +152,7 @@ def collect_checkpoint(
     source_dir.mkdir(parents=True, exist_ok=True)
     for stage, host in enumerate(hosts):
         destination = source_dir / checkpoint_name(stage, step)
-        remote = root / "relics" / run_name / destination.name
+        remote = root / "output" / "relics" / run_name / destination.name
         subprocess.run(
             [
                 "rsync",
@@ -490,7 +490,7 @@ def main() -> None:
     parser.add_argument(
         "--metrics",
         default=None,
-        help="JSONL metrics path; defaults to runs/<run-name>/metrics.jsonl",
+        help="JSONL metrics path; defaults to output/runs/<run-name>/metrics.jsonl",
     )
     parser.add_argument(
         "--dtype",
@@ -507,13 +507,13 @@ def main() -> None:
     ).split()
     source_dir = Path(
         args.source_dir
-        or f"hf_export/sources/{args.run_name}-step{args.step}"
+        or f"output/hf_export/sources/{args.run_name}-step{args.step}"
     )
     output_dir = Path(
-        args.out or f"hf_export/{args.run_name}-step{args.step}"
+        args.out or f"output/hf_export/{args.run_name}-step{args.step}"
     )
     metrics_path = Path(
-        args.metrics or root / "runs" / args.run_name / "metrics.jsonl"
+        args.metrics or root / "output" / "runs" / args.run_name / "metrics.jsonl"
     )
     collect_checkpoint(
         source_dir=source_dir,

@@ -4,6 +4,9 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
+#include <fcntl.h>
+#include <unistd.h>
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -11,10 +14,13 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <initializer_list>
 #include <limits>
 #include <numeric>
 #include <random>
 #include <stdexcept>
+#include <string>
+#include <system_error>
 #include <type_traits>
 #include <vector>
 
@@ -100,20 +106,86 @@ struct Model1MMxFp6RelicHeader {
     uint64_t step = 0;
 };
 
-__device__ __forceinline__ float load_prob(const float* p, size_t idx) {
-    return p[idx];
+// Resumable training checkpoint: header, then FP32 params, AdamW m, AdamW v ([total] each).
+struct Model1MCheckpointHeader {
+    char magic[8] = {'A', 'X', 'I', 'N', 'O', 'C', 'K', '\0'};
+    uint32_t version = 1;
+    uint32_t vocab_size = 0;
+    uint32_t d_model = 0;
+    uint32_t n_layers = 0;
+    uint32_t n_heads = 0;
+    uint32_t d_ff = 0;
+    uint32_t seq_len = 0;
+    float rope_theta = 0.0f;
+    uint32_t precision = 0;
+    uint32_t sr_rng_state = 0;
+    uint32_t total_steps = 0;
+    uint32_t micro_batch = 0;
+    uint32_t n_microbatches = 0;
+    uint32_t data_seed = 0;
+    uint32_t reserved0 = 0;
+    uint32_t reserved1 = 0;
+    uint64_t step = 0;
+    uint64_t skipped_steps = 0;
+    uint64_t total_params = 0;
+};
+static_assert(sizeof(Model1MCheckpointHeader) == 96, "checkpoint header must have no implicit padding");
+static_assert(std::is_trivially_copyable_v<Model1MCheckpointHeader>);
+
+struct ByteChunk {
+    const void* data;
+    size_t size;
+};
+
+// Writes `path.tmp`, fsyncs it, renames over `path`, then fsyncs the directory so the new
+// file survives a crash or power loss (rename alone only makes the swap atomic).
+void write_file_durably(const std::filesystem::path& path, std::initializer_list<ByteChunk> chunks) {
+    const std::filesystem::path dir = path.has_parent_path() ? path.parent_path() : std::filesystem::path(".");
+    std::filesystem::create_directories(dir);
+    const std::filesystem::path tmp = path.string() + ".tmp";
+    std::FILE* f = std::fopen(tmp.c_str(), "wb");
+    if (f == nullptr) {
+        throw std::runtime_error("failed to open checkpoint temp file: " + tmp.string());
+    }
+    bool ok = true;
+    for (const auto& chunk : chunks) {
+        ok = ok && std::fwrite(chunk.data, 1, chunk.size, f) == chunk.size;
+    }
+    ok = ok && std::fflush(f) == 0 && ::fsync(::fileno(f)) == 0;
+    ok = (std::fclose(f) == 0) && ok;
+    if (!ok) {
+        std::error_code ec;
+        std::filesystem::remove(tmp, ec);
+        throw std::runtime_error("failed to write checkpoint: " + tmp.string());
+    }
+    std::filesystem::rename(tmp, path);
+    const int dfd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY);
+    if (dfd >= 0) {
+        (void)::fsync(dfd);
+        ::close(dfd);
+    }
 }
 
-__device__ __forceinline__ float load_prob(const __nv_bfloat16* p, size_t idx) {
-    return __bfloat162float(p[idx]);
+__device__ __forceinline__ float to_float(float v) {
+    return v;
 }
 
-__device__ __forceinline__ void store_prob(float* p, size_t idx, float val) {
-    p[idx] = val;
+__device__ __forceinline__ float to_float(__nv_bfloat16 v) {
+    return __bfloat162float(v);
 }
 
-__device__ __forceinline__ void store_prob(__nv_bfloat16* p, size_t idx, float val) {
-    p[idx] = __float2bfloat16(val);
+__device__ __forceinline__ float warp_allreduce_max(float v) {
+    for (int off = 16; off > 0; off >>= 1) {
+        v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, off));
+    }
+    return v;
+}
+
+__device__ __forceinline__ float warp_allreduce_sum(float v) {
+    for (int off = 16; off > 0; off >>= 1) {
+        v += __shfl_xor_sync(0xFFFFFFFFu, v, off);
+    }
+    return v;
 }
 
 __global__ void embed_fwd_kernel(const float* __restrict__ w_emb,
@@ -316,212 +388,593 @@ __global__ void qkv_merge_rope_bwd_kernel(const float* __restrict__ dQ,
     d_qkv[base_qkv + 2 * d + h * Dh + 2 * p + 1] = dV[src + 1];
 }
 
-// Causal MHA forward templated on attention probability storage (float or __nv_bfloat16).
-// Uses FP32 scratch d_att_ds for exact softmax before writing compact P[b, h, t, :].
-template <typename ProbT>
-__global__ void causal_attn_fwd_kernel(const float* __restrict__ Q,
-                                       const float* __restrict__ K,
-                                       const float* __restrict__ V,
-                                       float* __restrict__ score_scratch,
-                                       ProbT* __restrict__ P,
-                                       float* __restrict__ attn_out,
-                                       int B,
-                                       int H,
-                                       int S,
-                                       int Dh,
-                                       float scale) {
-    const int bh = blockIdx.x / S;
-    const int t = blockIdx.x % S;
-    if (bh >= B * H) {
-        return;
-    }
+// ---------------------------------------------------------------------------------------------
+// Fused causal attention (FlashAttention-style, FP32).
+//
+// Nothing of size S x S is stored. The forward pass keeps a running max / sum per query row
+// (online softmax) and saves only the row log-sum-exp. The backward pass recomputes
+// P = exp(scale * q.k - lse) tile by tile.
+//
+// Tiles are 32 rows (one per lane). A 256-thread block holds 8 warps; each warp owns 4 rows,
+// so every block covers 32 query rows (forward, dQ) or 32 key rows (dK/dV). Each lane keeps
+// CH = ceil(Dh / 32) output channels in registers (Dh <= kMaxHeadDim).
+// ---------------------------------------------------------------------------------------------
+constexpr int kAttnTile = 32;
+constexpr int kAttnWarps = 8;
+constexpr int kAttnRows = kAttnTile / kAttnWarps;  // rows per warp
+constexpr int kAttnThreads = kAttnWarps * 32;
+static_assert(kAttnWarps * kAttnRows == kAttnTile, "attention tile must split evenly across warps");
+
+[[nodiscard]] constexpr size_t flash_fwd_smem_bytes(int Dh) {
+    // Q [32][Dh] + K [32][Dh + 1] + V [32][Dh]
+    return static_cast<size_t>(kAttnTile) * static_cast<size_t>(3 * Dh + 1) * sizeof(float);
+}
+
+[[nodiscard]] constexpr size_t flash_bwd_dkdv_smem_bytes(int Dh) {
+    // K, V [32][Dh] + Q, dO [32][Dh + 1] + lse, dvec [32]
+    return static_cast<size_t>(kAttnTile) * static_cast<size_t>(4 * Dh + 4) * sizeof(float);
+}
+
+[[nodiscard]] constexpr size_t flash_bwd_dq_smem_bytes(int Dh) {
+    // Q, dO [32][Dh] + K, V [32][Dh + 1]
+    return static_cast<size_t>(kAttnTile) * static_cast<size_t>(4 * Dh + 2) * sizeof(float);
+}
+
+// O[b, t, h*Dh + c] = softmax_j<=t(scale * q_t . k_j) @ V. Optional BF16 copy of O. LSE[bh, t].
+template <int CH>
+__global__ void __launch_bounds__(kAttnThreads)
+flash_attn_fwd_kernel(const float* __restrict__ Q,
+                      const float* __restrict__ K,
+                      const float* __restrict__ V,
+                      float* __restrict__ O,
+                      __nv_bfloat16* __restrict__ O_bf16,
+                      float* __restrict__ LSE,
+                      int H,
+                      int S,
+                      int Dh,
+                      float scale) {
+    extern __shared__ float smem[];
+    const int ldk = Dh + 1;  // odd stride: lane-indexed K rows are bank-conflict free
+    float* Qs = smem;
+    float* Ks = Qs + kAttnTile * Dh;
+    float* Vs = Ks + kAttnTile * ldk;
+
+    const int bh = blockIdx.y;
     const int b = bh / H;
     const int h = bh % H;
+    const int q0 = blockIdx.x * kAttnTile;
     const int tid = threadIdx.x;
-    __shared__ float s_buf[kBlockSize];
+    const int lane = tid & 31;
+    const int row0 = (tid >> 5) * kAttnRows;
+    const size_t head_off = static_cast<size_t>(bh) * S * Dh;
+    const float* Qh = Q + head_off;
+    const float* Kh = K + head_off;
+    const float* Vh = V + head_off;
 
-    const float* qt = Q + (static_cast<size_t>(bh) * S + t) * Dh;
-    const float* k_bh = K + static_cast<size_t>(bh) * S * Dh;
-    const float* v_bh = V + static_cast<size_t>(bh) * S * Dh;
-    const size_t row_off = (static_cast<size_t>(bh) * S + t) * S;
-    float* s_row = score_scratch + row_off;
+    for (int i = tid; i < kAttnTile * Dh; i += kAttnThreads) {
+        const int r = i / Dh;
+        const int t = q0 + r;
+        Qs[i] = (t < S) ? Qh[static_cast<size_t>(t) * Dh + (i - r * Dh)] : 0.0f;
+    }
 
-    // 1. Causal dot products and max score in FP32.
-    float local_max = -INFINITY;
-    for (int j = tid; j < S; j += kBlockSize) {
-        if (j <= t) {
-            const float* kj = k_bh + static_cast<size_t>(j) * Dh;
-            float dot = 0.0f;
-            for (int c = 0; c < Dh; ++c) {
-                dot += qt[c] * kj[c];
-            }
-            const float score = dot * scale;
-            s_row[j] = score;
-            if (score > local_max) {
-                local_max = score;
-            }
-        } else {
-            s_row[j] = 0.0f;
-            store_prob(P, row_off + static_cast<size_t>(j), 0.0f);
+    float m[kAttnRows];
+    float l[kAttnRows];
+    float acc[kAttnRows][CH];
+#pragma unroll
+    for (int r = 0; r < kAttnRows; ++r) {
+        m[r] = -INFINITY;
+        l[r] = 0.0f;
+#pragma unroll
+        for (int ch = 0; ch < CH; ++ch) {
+            acc[r][ch] = 0.0f;
         }
     }
-    s_buf[tid] = local_max;
-    __syncthreads();
-    for (int off = kBlockSize / 2; off > 0; off >>= 1) {
-        if (tid < off && s_buf[tid + off] > s_buf[tid]) {
-            s_buf[tid] = s_buf[tid + off];
+
+    const int q_end = min(q0 + kAttnTile, S);
+    const int warp_last = min(q0 + row0 + kAttnRows, S) - 1;  // last valid query row of this warp
+
+    for (int k0 = 0; k0 < q_end; k0 += kAttnTile) {
+        __syncthreads();
+        for (int i = tid; i < kAttnTile * Dh; i += kAttnThreads) {
+            const int r = i / Dh;
+            const int c = i - r * Dh;
+            const int j = k0 + r;
+            const bool ok = j < S;
+            Ks[r * ldk + c] = ok ? Kh[static_cast<size_t>(j) * Dh + c] : 0.0f;
+            Vs[r * Dh + c] = ok ? Vh[static_cast<size_t>(j) * Dh + c] : 0.0f;
         }
         __syncthreads();
-    }
-    const float max_val = s_buf[0];
-    __syncthreads();
-
-    // 2. Softmax normalization over [0..t] in FP32.
-    float local_sum = 0.0f;
-    for (int j = tid; j <= t; j += kBlockSize) {
-        const float e = expf(s_row[j] - max_val);
-        s_row[j] = e;
-        local_sum += e;
-    }
-    s_buf[tid] = local_sum;
-    __syncthreads();
-    for (int off = kBlockSize / 2; off > 0; off >>= 1) {
-        if (tid < off) {
-            s_buf[tid] += s_buf[tid + off];
+        if (k0 > warp_last) {
+            continue;  // every key in this tile is in the future for this warp's rows
         }
-        __syncthreads();
-    }
-    const float inv_sum = 1.0f / s_buf[0];
-    __syncthreads();
 
-    for (int j = tid; j <= t; j += kBlockSize) {
-        const float prob = s_row[j] * inv_sum;
-        s_row[j] = prob;
-        store_prob(P, row_off + static_cast<size_t>(j), prob);
-    }
-    __syncthreads();
-
-    // 3. Weighted sum of V written directly into [B, S, H * Dh].
-    float* out_dst = attn_out + (static_cast<size_t>(b) * S + t) * (H * Dh) + h * Dh;
-    for (int c = tid; c < Dh; c += kBlockSize) {
-        float acc = 0.0f;
-        for (int j = 0; j <= t; ++j) {
-            acc += s_row[j] * v_bh[static_cast<size_t>(j) * Dh + c];
+        // Scores: lane = key, R query rows at once.
+        float s[kAttnRows];
+#pragma unroll
+        for (int r = 0; r < kAttnRows; ++r) {
+            s[r] = 0.0f;
         }
-        out_dst[c] = acc;
+        const float* krow = Ks + lane * ldk;
+        for (int c = 0; c < Dh; ++c) {
+            const float kv = krow[c];
+#pragma unroll
+            for (int r = 0; r < kAttnRows; ++r) {
+                s[r] = fmaf(Qs[(row0 + r) * Dh + c], kv, s[r]);
+            }
+        }
+
+        // Online softmax update per row.
+        const int kj = k0 + lane;
+        float p[kAttnRows];
+#pragma unroll
+        for (int r = 0; r < kAttnRows; ++r) {
+            const int t = q0 + row0 + r;
+            const bool valid = (t < S) && (kj <= t);
+            const float sc = valid ? s[r] * scale : -INFINITY;
+            const float tile_max = warp_allreduce_max(sc);
+            if (tile_max == -INFINITY) {
+                p[r] = 0.0f;  // warp-uniform: no visible key in this tile
+                continue;
+            }
+            const float m_new = fmaxf(m[r], tile_max);
+            const float corr = expf(m[r] - m_new);
+            p[r] = valid ? expf(sc - m_new) : 0.0f;
+            l[r] = l[r] * corr + warp_allreduce_sum(p[r]);
+            m[r] = m_new;
+#pragma unroll
+            for (int ch = 0; ch < CH; ++ch) {
+                acc[r][ch] *= corr;
+            }
+        }
+
+        // acc += P @ V: lane = output channel, broadcast p_j with shuffles.
+        const int jn = min(kAttnTile, warp_last - k0 + 1);
+        for (int j = 0; j < jn; ++j) {
+            float pj[kAttnRows];
+#pragma unroll
+            for (int r = 0; r < kAttnRows; ++r) {
+                pj[r] = __shfl_sync(0xFFFFFFFFu, p[r], j);
+            }
+#pragma unroll
+            for (int ch = 0; ch < CH; ++ch) {
+                const int c = lane + 32 * ch;
+                if (c < Dh) {
+                    const float vv = Vs[j * Dh + c];
+#pragma unroll
+                    for (int r = 0; r < kAttnRows; ++r) {
+                        acc[r][ch] = fmaf(pj[r], vv, acc[r][ch]);
+                    }
+                }
+            }
+        }
+    }
+
+    const int d = H * Dh;
+#pragma unroll
+    for (int r = 0; r < kAttnRows; ++r) {
+        const int t = q0 + row0 + r;
+        if (t >= S) {
+            continue;
+        }
+        const float inv_l = 1.0f / l[r];
+        const size_t base = (static_cast<size_t>(b) * S + t) * d + static_cast<size_t>(h) * Dh;
+#pragma unroll
+        for (int ch = 0; ch < CH; ++ch) {
+            const int c = lane + 32 * ch;
+            if (c < Dh) {
+                const float o = acc[r][ch] * inv_l;
+                O[base + c] = o;
+                if (O_bf16 != nullptr) {
+                    O_bf16[base + c] = __float2bfloat16(o);
+                }
+            }
+        }
+        if (lane == 0) {
+            LSE[static_cast<size_t>(bh) * S + t] = m[r] + logf(l[r]);
+        }
     }
 }
 
-// Causal MHA backward part 1: computes dS[b, h, t, j] and dQ[b, h, t, :].
-template <typename ProbT>
-__global__ void causal_attn_bwd_dq_ds_kernel(const float* __restrict__ d_attn_out,
-                                             const float* __restrict__ K,
-                                             const float* __restrict__ V,
-                                             const ProbT* __restrict__ P,
-                                             float* __restrict__ dS,
-                                             float* __restrict__ dQ,
-                                             int B,
-                                             int H,
-                                             int S,
-                                             int Dh,
-                                             float scale) {
-    const int bh = blockIdx.x / S;
-    const int t = blockIdx.x % S;
-    if (bh >= B * H) {
-        return;
+// Dvec[bh, t] = dO_t . O_t (= sum_j P_tj dP_tj), one warp per attention row.
+template <typename OT>
+__global__ void flash_attn_bwd_dvec_kernel(const float* __restrict__ dO,
+                                           const OT* __restrict__ O,
+                                           float* __restrict__ Dvec,
+                                           int rows,
+                                           int H,
+                                           int S,
+                                           int Dh) {
+    const int row = static_cast<int>((static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5);
+    const int lane = threadIdx.x & 31;
+    if (row >= rows) {
+        return;  // warp-uniform
     }
+    const int bh = row / S;
+    const int t = row - bh * S;
     const int b = bh / H;
-    const int h = bh % H;
-    const int tid = threadIdx.x;
-    __shared__ float s_sum[kBlockSize];
-
-    const float* dout_t = d_attn_out + (static_cast<size_t>(b) * S + t) * (H * Dh) + h * Dh;
-    const float* k_bh = K + static_cast<size_t>(bh) * S * Dh;
-    const float* v_bh = V + static_cast<size_t>(bh) * S * Dh;
-    const size_t row_off = (static_cast<size_t>(bh) * S + t) * S;
-    float* ds_row = dS + row_off;
-
-    float local_dot = 0.0f;
-    for (int j = tid; j < S; j += kBlockSize) {
-        if (j <= t) {
-            const float* vj = v_bh + static_cast<size_t>(j) * Dh;
-            float dp = 0.0f;
-            for (int c = 0; c < Dh; ++c) {
-                dp += dout_t[c] * vj[c];
-            }
-            ds_row[j] = dp;
-            local_dot += load_prob(P, row_off + static_cast<size_t>(j)) * dp;
-        } else {
-            ds_row[j] = 0.0f;
-        }
+    const int h = bh - b * H;
+    const size_t base = (static_cast<size_t>(b) * S + t) * static_cast<size_t>(H * Dh) +
+                        static_cast<size_t>(h) * Dh;
+    float acc = 0.0f;
+    for (int c = lane; c < Dh; c += 32) {
+        acc = fmaf(dO[base + c], to_float(O[base + c]), acc);
     }
-    s_sum[tid] = local_dot;
-    __syncthreads();
-    for (int off = kBlockSize / 2; off > 0; off >>= 1) {
-        if (tid < off) {
-            s_sum[tid] += s_sum[tid + off];
-        }
-        __syncthreads();
-    }
-    const float dot_p_dp = s_sum[0];
-    __syncthreads();
-
-    for (int j = tid; j <= t; j += kBlockSize) {
-        ds_row[j] = load_prob(P, row_off + static_cast<size_t>(j)) * (ds_row[j] - dot_p_dp) * scale;
-    }
-    __syncthreads();
-
-    float* dq_t = dQ + (static_cast<size_t>(bh) * S + t) * Dh;
-    for (int c = tid; c < Dh; c += kBlockSize) {
-        float acc = 0.0f;
-        for (int j = 0; j <= t; ++j) {
-            acc += ds_row[j] * k_bh[static_cast<size_t>(j) * Dh + c];
-        }
-        dq_t[c] = acc;
+    acc = warp_allreduce_sum(acc);
+    if (lane == 0) {
+        Dvec[row] = acc;
     }
 }
 
-// Causal MHA backward part 2: computes dK[b, h, j, :] and dV[b, h, j, :] with zero atomics.
-template <typename ProbT>
-__global__ void causal_attn_bwd_dk_dv_kernel(const float* __restrict__ d_attn_out,
-                                             const float* __restrict__ Q,
-                                             const ProbT* __restrict__ P,
-                                             const float* __restrict__ dS,
-                                             float* __restrict__ dK,
-                                             float* __restrict__ dV,
-                                             int B,
-                                             int H,
-                                             int S,
-                                             int Dh) {
-    const int bh = blockIdx.x / S;
-    const int j = blockIdx.x % S;
-    if (bh >= B * H) {
-        return;
-    }
+// dK, dV for 32 keys per block: loop over query tiles t >= k0, recompute P and dS.
+//   dV_j += sum_t P_tj dO_t,   dK_j += sum_t dS_tj q_t,   dS_tj = P_tj (dO_t . v_j - Dvec_t) * scale
+template <int CH>
+__global__ void __launch_bounds__(kAttnThreads)
+flash_attn_bwd_dkdv_kernel(const float* __restrict__ Q,
+                           const float* __restrict__ K,
+                           const float* __restrict__ V,
+                           const float* __restrict__ dO,
+                           const float* __restrict__ LSE,
+                           const float* __restrict__ Dvec,
+                           float* __restrict__ dK,
+                           float* __restrict__ dV,
+                           int H,
+                           int S,
+                           int Dh,
+                           float scale) {
+    extern __shared__ float smem[];
+    const int ldq = Dh + 1;
+    float* Ks = smem;                   // [32][Dh]   (row-broadcast reads)
+    float* Vs = Ks + kAttnTile * Dh;    // [32][Dh]
+    float* Qs = Vs + kAttnTile * Dh;    // [32][Dh+1] (lane-indexed reads)
+    float* dOs = Qs + kAttnTile * ldq;  // [32][Dh+1]
+    float* Ls = dOs + kAttnTile * ldq;  // [32]
+    float* Ds = Ls + kAttnTile;         // [32]
+
+    const int bh = blockIdx.y;
     const int b = bh / H;
     const int h = bh % H;
+    const int k0 = blockIdx.x * kAttnTile;
     const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int row0 = (tid >> 5) * kAttnRows;
+    const int kfirst = k0 + row0;
+    const int d = H * Dh;
+    const size_t head_off = static_cast<size_t>(bh) * S * Dh;
+    const float* Qh = Q + head_off;
 
-    const float* q_bh = Q + static_cast<size_t>(bh) * S * Dh;
-    const size_t p_bh_off = static_cast<size_t>(bh) * S * S;
-    const float* ds_bh = dS + p_bh_off;
-    float* dk_j = dK + (static_cast<size_t>(bh) * S + j) * Dh;
-    float* dv_j = dV + (static_cast<size_t>(bh) * S + j) * Dh;
+    for (int i = tid; i < kAttnTile * Dh; i += kAttnThreads) {
+        const int r = i / Dh;
+        const int j = k0 + r;
+        const bool ok = j < S;
+        Ks[i] = ok ? K[head_off + static_cast<size_t>(j) * Dh + (i - r * Dh)] : 0.0f;
+        Vs[i] = ok ? V[head_off + static_cast<size_t>(j) * Dh + (i - r * Dh)] : 0.0f;
+    }
 
-    for (int c = tid; c < Dh; c += kBlockSize) {
-        float acc_k = 0.0f;
-        float acc_v = 0.0f;
-        for (int t = j; t < S; ++t) {
-            const size_t tj = static_cast<size_t>(t) * S + j;
-            const float ds_tj = ds_bh[tj];
-            const float p_tj = load_prob(P, p_bh_off + tj);
-            acc_k += ds_tj * q_bh[static_cast<size_t>(t) * Dh + c];
-            const float dout_t_c =
-                d_attn_out[(static_cast<size_t>(b) * S + t) * (H * Dh) + h * Dh + c];
-            acc_v += p_tj * dout_t_c;
+    float acc_k[kAttnRows][CH];
+    float acc_v[kAttnRows][CH];
+#pragma unroll
+    for (int r = 0; r < kAttnRows; ++r) {
+#pragma unroll
+        for (int ch = 0; ch < CH; ++ch) {
+            acc_k[r][ch] = 0.0f;
+            acc_v[r][ch] = 0.0f;
         }
-        dk_j[c] = acc_k;
-        dv_j[c] = acc_v;
+    }
+
+    for (int q0 = k0; q0 < S; q0 += kAttnTile) {
+        __syncthreads();
+        for (int i = tid; i < kAttnTile * Dh; i += kAttnThreads) {
+            const int r = i / Dh;
+            const int c = i - r * Dh;
+            const int t = q0 + r;
+            const bool ok = t < S;
+            Qs[r * ldq + c] = ok ? Qh[static_cast<size_t>(t) * Dh + c] : 0.0f;
+            dOs[r * ldq + c] =
+                ok ? dO[(static_cast<size_t>(b) * S + t) * d + static_cast<size_t>(h) * Dh + c] : 0.0f;
+        }
+        if (tid < kAttnTile) {
+            const int t = q0 + tid;
+            const bool ok = t < S;
+            Ls[tid] = ok ? LSE[static_cast<size_t>(bh) * S + t] : 0.0f;
+            Ds[tid] = ok ? Dvec[static_cast<size_t>(bh) * S + t] : 0.0f;
+        }
+        __syncthreads();
+        if (kfirst >= S) {
+            continue;  // this warp owns no valid keys
+        }
+
+        // lane = query row t; R keys at once.
+        const int t = q0 + lane;
+        float s[kAttnRows];
+        float dp[kAttnRows];
+#pragma unroll
+        for (int r = 0; r < kAttnRows; ++r) {
+            s[r] = 0.0f;
+            dp[r] = 0.0f;
+        }
+        const float* qrow = Qs + lane * ldq;
+        const float* dorow = dOs + lane * ldq;
+        for (int c = 0; c < Dh; ++c) {
+            const float qv = qrow[c];
+            const float dov = dorow[c];
+#pragma unroll
+            for (int r = 0; r < kAttnRows; ++r) {
+                s[r] = fmaf(qv, Ks[(row0 + r) * Dh + c], s[r]);
+                dp[r] = fmaf(dov, Vs[(row0 + r) * Dh + c], dp[r]);
+            }
+        }
+        const float lse_t = Ls[lane];
+        const float dvec_t = Ds[lane];
+        float p[kAttnRows];
+        float ds[kAttnRows];
+#pragma unroll
+        for (int r = 0; r < kAttnRows; ++r) {
+            const bool valid = (t < S) && (kfirst + r <= t);
+            p[r] = valid ? expf(s[r] * scale - lse_t) : 0.0f;
+            ds[r] = valid ? p[r] * (dp[r] - dvec_t) * scale : 0.0f;
+        }
+
+        // lane = output channel; broadcast p / ds of query row i.
+        const int tn = min(kAttnTile, S - q0);
+        for (int i = 0; i < tn; ++i) {
+            float pi[kAttnRows];
+            float dsi[kAttnRows];
+#pragma unroll
+            for (int r = 0; r < kAttnRows; ++r) {
+                pi[r] = __shfl_sync(0xFFFFFFFFu, p[r], i);
+                dsi[r] = __shfl_sync(0xFFFFFFFFu, ds[r], i);
+            }
+#pragma unroll
+            for (int ch = 0; ch < CH; ++ch) {
+                const int c = lane + 32 * ch;
+                if (c < Dh) {
+                    const float dov = dOs[i * ldq + c];
+                    const float qv = Qs[i * ldq + c];
+#pragma unroll
+                    for (int r = 0; r < kAttnRows; ++r) {
+                        acc_v[r][ch] = fmaf(pi[r], dov, acc_v[r][ch]);
+                        acc_k[r][ch] = fmaf(dsi[r], qv, acc_k[r][ch]);
+                    }
+                }
+            }
+        }
+    }
+
+#pragma unroll
+    for (int r = 0; r < kAttnRows; ++r) {
+        const int j = kfirst + r;
+        if (j >= S) {
+            continue;
+        }
+        const size_t base = head_off + static_cast<size_t>(j) * Dh;
+#pragma unroll
+        for (int ch = 0; ch < CH; ++ch) {
+            const int c = lane + 32 * ch;
+            if (c < Dh) {
+                dK[base + c] = acc_k[r][ch];
+                dV[base + c] = acc_v[r][ch];
+            }
+        }
+    }
+}
+
+// dQ for 32 query rows per block: dQ_t = sum_j<=t dS_tj k_j (no atomics, deterministic).
+template <int CH>
+__global__ void __launch_bounds__(kAttnThreads)
+flash_attn_bwd_dq_kernel(const float* __restrict__ Q,
+                         const float* __restrict__ K,
+                         const float* __restrict__ V,
+                         const float* __restrict__ dO,
+                         const float* __restrict__ LSE,
+                         const float* __restrict__ Dvec,
+                         float* __restrict__ dQ,
+                         int H,
+                         int S,
+                         int Dh,
+                         float scale) {
+    extern __shared__ float smem[];
+    const int ldk = Dh + 1;
+    float* Qs = smem;                   // [32][Dh]   (row-broadcast reads)
+    float* dOs = Qs + kAttnTile * Dh;   // [32][Dh]
+    float* Ks = dOs + kAttnTile * Dh;   // [32][Dh+1] (lane-indexed reads)
+    float* Vs = Ks + kAttnTile * ldk;   // [32][Dh+1]
+
+    const int bh = blockIdx.y;
+    const int b = bh / H;
+    const int h = bh % H;
+    const int q0 = blockIdx.x * kAttnTile;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int row0 = (tid >> 5) * kAttnRows;
+    const int d = H * Dh;
+    const size_t head_off = static_cast<size_t>(bh) * S * Dh;
+    const float* Kh = K + head_off;
+    const float* Vh = V + head_off;
+
+    for (int i = tid; i < kAttnTile * Dh; i += kAttnThreads) {
+        const int r = i / Dh;
+        const int c = i - r * Dh;
+        const int t = q0 + r;
+        const bool ok = t < S;
+        Qs[i] = ok ? Q[head_off + static_cast<size_t>(t) * Dh + c] : 0.0f;
+        dOs[i] = ok ? dO[(static_cast<size_t>(b) * S + t) * d + static_cast<size_t>(h) * Dh + c] : 0.0f;
+    }
+
+    float lse[kAttnRows];
+    float dvec[kAttnRows];
+    float acc[kAttnRows][CH];
+#pragma unroll
+    for (int r = 0; r < kAttnRows; ++r) {
+        const int t = q0 + row0 + r;
+        lse[r] = (t < S) ? LSE[static_cast<size_t>(bh) * S + t] : 0.0f;
+        dvec[r] = (t < S) ? Dvec[static_cast<size_t>(bh) * S + t] : 0.0f;
+#pragma unroll
+        for (int ch = 0; ch < CH; ++ch) {
+            acc[r][ch] = 0.0f;
+        }
+    }
+
+    const int q_end = min(q0 + kAttnTile, S);
+    const int warp_last = min(q0 + row0 + kAttnRows, S) - 1;
+
+    for (int k0 = 0; k0 < q_end; k0 += kAttnTile) {
+        __syncthreads();
+        for (int i = tid; i < kAttnTile * Dh; i += kAttnThreads) {
+            const int r = i / Dh;
+            const int c = i - r * Dh;
+            const int j = k0 + r;
+            const bool ok = j < S;
+            Ks[r * ldk + c] = ok ? Kh[static_cast<size_t>(j) * Dh + c] : 0.0f;
+            Vs[r * ldk + c] = ok ? Vh[static_cast<size_t>(j) * Dh + c] : 0.0f;
+        }
+        __syncthreads();
+        if (k0 > warp_last) {
+            continue;
+        }
+
+        // lane = key j; R query rows at once.
+        float s[kAttnRows];
+        float dp[kAttnRows];
+#pragma unroll
+        for (int r = 0; r < kAttnRows; ++r) {
+            s[r] = 0.0f;
+            dp[r] = 0.0f;
+        }
+        const float* krow = Ks + lane * ldk;
+        const float* vrow = Vs + lane * ldk;
+        for (int c = 0; c < Dh; ++c) {
+            const float kv = krow[c];
+            const float vv = vrow[c];
+#pragma unroll
+            for (int r = 0; r < kAttnRows; ++r) {
+                s[r] = fmaf(Qs[(row0 + r) * Dh + c], kv, s[r]);
+                dp[r] = fmaf(dOs[(row0 + r) * Dh + c], vv, dp[r]);
+            }
+        }
+        const int kj = k0 + lane;
+        float ds[kAttnRows];
+#pragma unroll
+        for (int r = 0; r < kAttnRows; ++r) {
+            const int t = q0 + row0 + r;
+            const bool valid = (t < S) && (kj <= t);
+            const float p = valid ? expf(s[r] * scale - lse[r]) : 0.0f;
+            ds[r] = valid ? p * (dp[r] - dvec[r]) * scale : 0.0f;
+        }
+
+        // lane = output channel; broadcast ds of key j.
+        const int jn = min(kAttnTile, warp_last - k0 + 1);
+        for (int j = 0; j < jn; ++j) {
+            float dsj[kAttnRows];
+#pragma unroll
+            for (int r = 0; r < kAttnRows; ++r) {
+                dsj[r] = __shfl_sync(0xFFFFFFFFu, ds[r], j);
+            }
+#pragma unroll
+            for (int ch = 0; ch < CH; ++ch) {
+                const int c = lane + 32 * ch;
+                if (c < Dh) {
+                    const float kv = Ks[j * ldk + c];
+#pragma unroll
+                    for (int r = 0; r < kAttnRows; ++r) {
+                        acc[r][ch] = fmaf(dsj[r], kv, acc[r][ch]);
+                    }
+                }
+            }
+        }
+    }
+
+#pragma unroll
+    for (int r = 0; r < kAttnRows; ++r) {
+        const int t = q0 + row0 + r;
+        if (t >= S) {
+            continue;
+        }
+        const size_t base = head_off + static_cast<size_t>(t) * Dh;
+#pragma unroll
+        for (int ch = 0; ch < CH; ++ch) {
+            const int c = lane + 32 * ch;
+            if (c < Dh) {
+                dQ[base + c] = acc[r][ch];
+            }
+        }
+    }
+}
+
+// Runs `fn(std::integral_constant<int, CH>{})` with CH = channels per lane for head_dim.
+template <typename Fn>
+void dispatch_head_channels(int head_dim, Fn&& fn) {
+    if (head_dim <= 32) {
+        fn(std::integral_constant<int, 1>{});
+    } else if (head_dim <= 64) {
+        fn(std::integral_constant<int, 2>{});
+    } else {
+        fn(std::integral_constant<int, 4>{});
+    }
+}
+
+void launch_flash_attn_fwd(const float* Q,
+                           const float* K,
+                           const float* V,
+                           float* O,
+                           __nv_bfloat16* O_bf16,
+                           float* LSE,
+                           int B,
+                           int H,
+                           int S,
+                           int Dh,
+                           float scale) {
+    const dim3 grid(static_cast<unsigned>((S + kAttnTile - 1) / kAttnTile), static_cast<unsigned>(B * H));
+    dispatch_head_channels(Dh, [&](auto ch) {
+        constexpr int CH = decltype(ch)::value;
+        flash_attn_fwd_kernel<CH><<<grid, kAttnThreads, flash_fwd_smem_bytes(Dh)>>>(
+            Q, K, V, O, O_bf16, LSE, H, S, Dh, scale);
+    });
+    CUDA_CHECK(cudaGetLastError());
+}
+
+template <typename OT>
+void launch_flash_attn_bwd(const float* Q,
+                           const float* K,
+                           const float* V,
+                           const float* dO,
+                           const OT* O,
+                           const float* LSE,
+                           float* Dvec,
+                           float* dQ,
+                           float* dK,
+                           float* dV,
+                           int B,
+                           int H,
+                           int S,
+                           int Dh,
+                           float scale) {
+    const int rows = B * H * S;
+    constexpr int kDvecThreads = 256;
+    const auto dvec_blocks =
+        static_cast<unsigned>((static_cast<size_t>(rows) * 32 + kDvecThreads - 1) / kDvecThreads);
+    flash_attn_bwd_dvec_kernel<OT><<<dvec_blocks, kDvecThreads>>>(dO, O, Dvec, rows, H, S, Dh);
+    CUDA_CHECK(cudaGetLastError());
+
+    const dim3 grid(static_cast<unsigned>((S + kAttnTile - 1) / kAttnTile), static_cast<unsigned>(B * H));
+    dispatch_head_channels(Dh, [&](auto ch) {
+        constexpr int CH = decltype(ch)::value;
+        flash_attn_bwd_dkdv_kernel<CH><<<grid, kAttnThreads, flash_bwd_dkdv_smem_bytes(Dh)>>>(
+            Q, K, V, dO, LSE, Dvec, dK, dV, H, S, Dh, scale);
+        flash_attn_bwd_dq_kernel<CH><<<grid, kAttnThreads, flash_bwd_dq_smem_bytes(Dh)>>>(
+            Q, K, V, dO, LSE, Dvec, dQ, H, S, Dh, scale);
+    });
+    CUDA_CHECK(cudaGetLastError());
+}
+
+// Host-side guard: token IDs index embedding/LM-head rows inside the flat parameter buffer.
+void check_token_ids(std::span<const uint32_t> tokens, int vocab_size, const char* what) {
+    const auto v = static_cast<uint32_t>(vocab_size);
+    for (size_t i = 0; i < tokens.size(); ++i) {
+        if (tokens[i] >= v) {
+            throw std::invalid_argument(std::string(what) + " token id " + std::to_string(tokens[i]) +
+                                        " at index " + std::to_string(i) + " is >= vocab_size " +
+                                        std::to_string(vocab_size));
+        }
     }
 }
 
@@ -675,7 +1128,7 @@ Model1M::Model1M(const Model1MConfig& cfg, int max_batch_size, uint32_t seed)
     : cfg_(cfg),
       layout_(build_param_layout(cfg)),
       max_batch_size_(max_batch_size),
-      head_dim_(cfg.d_model / cfg.n_heads),
+      head_dim_(cfg.n_heads > 0 ? cfg.d_model / cfg.n_heads : 0),
       sr_rng_state_(seed ^ 0xA5A55A5Au) {
     if (cfg_.d_model <= 0 || cfg_.n_heads <= 0 || (cfg_.d_model % cfg_.n_heads) != 0) {
         throw std::invalid_argument("d_model must be divisible by n_heads");
@@ -683,8 +1136,43 @@ Model1M::Model1M(const Model1MConfig& cfg, int max_batch_size, uint32_t seed)
     if ((head_dim_ % 2) != 0) {
         throw std::invalid_argument("head_dim must be even for interleaved RoPE");
     }
+    if (head_dim_ > kMaxHeadDim) {
+        throw std::invalid_argument("head_dim must be <= " + std::to_string(kMaxHeadDim) +
+                                    " for the fused attention kernels");
+    }
     if (max_batch_size_ <= 0 || cfg_.seq_len <= 0) {
         throw std::invalid_argument("max_batch_size and seq_len must be > 0");
+    }
+    if (cfg_.vocab_size <= 0 || cfg_.d_ff <= 0 || cfg_.n_layers < 0) {
+        throw std::invalid_argument("vocab_size and d_ff must be > 0 and n_layers >= 0");
+    }
+
+    // Fused attention kernels use dynamic shared memory; head_dim > 96 needs more than the
+    // default 48 KiB per block (opt-in up to the device limit).
+    {
+        const size_t need = std::max({flash_fwd_smem_bytes(head_dim_),
+                                      flash_bwd_dkdv_smem_bytes(head_dim_),
+                                      flash_bwd_dq_smem_bytes(head_dim_)});
+        int device = 0;
+        int optin = 0;
+        CUDA_CHECK(cudaGetDevice(&device));
+        CUDA_CHECK(cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, device));
+        if (need > static_cast<size_t>(optin)) {
+            throw std::invalid_argument("head_dim " + std::to_string(head_dim_) +
+                                        " needs more shared memory than this GPU allows per block");
+        }
+        dispatch_head_channels(head_dim_, [&](auto ch) {
+            constexpr int CH = decltype(ch)::value;
+            CUDA_CHECK(cudaFuncSetAttribute(flash_attn_fwd_kernel<CH>,
+                                            cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                            static_cast<int>(flash_fwd_smem_bytes(head_dim_))));
+            CUDA_CHECK(cudaFuncSetAttribute(flash_attn_bwd_dkdv_kernel<CH>,
+                                            cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                            static_cast<int>(flash_bwd_dkdv_smem_bytes(head_dim_))));
+            CUDA_CHECK(cudaFuncSetAttribute(flash_attn_bwd_dq_kernel<CH>,
+                                            cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                            static_cast<int>(flash_bwd_dq_smem_bytes(head_dim_))));
+        });
     }
 
     CUBLAS_CHECK(cublasCreate(&cublas_));
@@ -758,10 +1246,8 @@ Model1M::Model1M(const Model1MConfig& cfg, int max_batch_size, uint32_t seed)
 
     // Allocate token buffers, per-layer activations, and backward scratch.
     const size_t max_n = static_cast<size_t>(max_batch_size_) * static_cast<size_t>(cfg_.seq_len);
-    const size_t att_sz = static_cast<size_t>(max_batch_size_) * static_cast<size_t>(cfg_.n_heads) *
-                          static_cast<size_t>(cfg_.seq_len) * static_cast<size_t>(cfg_.seq_len);
+    const size_t att_rows = max_n * static_cast<size_t>(cfg_.n_heads);  // [B, H, S]
     const bool is_mx = (cfg_.precision == Precision::MXFP6);
-    const bool compact_att = (cfg_.precision != Precision::FP32);
 
     alloc_bytes(&d_x_, max_n * sizeof(uint32_t));
     alloc_bytes(&d_y_, max_n * sizeof(uint32_t));
@@ -783,15 +1269,12 @@ Model1M::Model1M(const Model1MConfig& cfg, int max_batch_size, uint32_t seed)
         alloc_bytes(&a.q, max_n * d * sizeof(float), true);
         alloc_bytes(&a.k, max_n * d * sizeof(float), true);
         alloc_bytes(&a.v, max_n * d * sizeof(float), true);
-        if (compact_att) {
-            alloc_bytes(&a.att_p_bf16, att_sz * sizeof(__nv_bfloat16), true);
-        } else {
-            alloc_bytes(&a.att_p_fp32, att_sz * sizeof(float), true);
-        }
+        alloc_bytes(&a.lse, att_rows * sizeof(float), true);
         if (is_mx) {
             a.attn_out_mx.allocate(max_n * d);
             activation_vram_bytes_ += a.attn_out_mx.bytes();
             total_vram_bytes_ += a.attn_out_mx.bytes();
+            alloc_bytes(&a.attn_o_bf16, max_n * d * sizeof(__nv_bfloat16), true);
         } else {
             alloc_bytes(&a.attn_out, max_n * d * sizeof(float), true);
         }
@@ -846,7 +1329,7 @@ Model1M::Model1M(const Model1MConfig& cfg, int max_batch_size, uint32_t seed)
     alloc_bytes(&d_dq_, max_n * d * sizeof(float));
     alloc_bytes(&d_dk_, max_n * d * sizeof(float));
     alloc_bytes(&d_dv_, max_n * d * sizeof(float));
-    alloc_bytes(&d_att_ds_, att_sz * sizeof(float));
+    alloc_bytes(&d_attn_dvec_, att_rows * sizeof(float));
     alloc_bytes(&d_dmlp_, max_n * ff * sizeof(float));
     alloc_bytes(&d_dmlp_pre_, max_n * ff * sizeof(float));
 }
@@ -854,7 +1337,7 @@ Model1M::Model1M(const Model1MConfig& cfg, int max_batch_size, uint32_t seed)
 Model1M::~Model1M() {
     cudaFree(d_dmlp_pre_);
     cudaFree(d_dmlp_);
-    cudaFree(d_att_ds_);
+    cudaFree(d_attn_dvec_);
     cudaFree(d_dv_);
     cudaFree(d_dk_);
     cudaFree(d_dq_);
@@ -884,10 +1367,10 @@ Model1M::~Model1M() {
         cudaFree(a.norm2);
         cudaFree(a.rstd2);
         cudaFree(a.x_mid);
+        cudaFree(a.attn_o_bf16);
         a.attn_out_mx.free();
         cudaFree(a.attn_out);
-        cudaFree(a.att_p_bf16);
-        cudaFree(a.att_p_fp32);
+        cudaFree(a.lse);
         cudaFree(a.v);
         cudaFree(a.k);
         cudaFree(a.q);
@@ -1052,13 +1535,13 @@ void Model1M::forward_internal(std::span<const uint32_t> h_x, int batch_size, in
     if (h_x.size() != static_cast<size_t>(N)) {
         throw std::invalid_argument("h_x span length must equal batch_size * seq_len");
     }
+    check_token_ids(h_x, cfg_.vocab_size, "input");
     const int d = cfg_.d_model;
     const int ff = cfg_.d_ff;
     const int H = cfg_.n_heads;
     const int V = cfg_.vocab_size;
     const float attn_scale = 1.0f / std::sqrt(static_cast<float>(head_dim_));
     const bool is_mx = (cfg_.precision == Precision::MXFP6);
-    const bool compact_att = (cfg_.precision != Precision::FP32);
 
     CUDA_CHECK(cudaMemcpy(d_x_, h_x.data(), h_x.size_bytes(), cudaMemcpyHostToDevice));
 
@@ -1089,15 +1572,20 @@ void Model1M::forward_internal(std::span<const uint32_t> h_x, int batch_size, in
             d_qkv_scratch_, d_rope_cos_, d_rope_sin_, a.q, a.k, a.v, batch_size, seq_len, H, head_dim_);
         CUDA_CHECK(cudaGetLastError());
 
+        // MXFP6 mode feeds FP32 O to the quantizing GEMM via scratch and keeps a BF16 copy of O
+        // for the dO·O term of the attention backward.
         float* attn_out_dst = is_mx ? d_act_scratch_ : a.attn_out;
-        if (compact_att) {
-            causal_attn_fwd_kernel<__nv_bfloat16><<<batch_size * H * seq_len, kBlockSize>>>(
-                a.q, a.k, a.v, d_att_ds_, a.att_p_bf16, attn_out_dst, batch_size, H, seq_len, head_dim_, attn_scale);
-        } else {
-            causal_attn_fwd_kernel<float><<<batch_size * H * seq_len, kBlockSize>>>(
-                a.q, a.k, a.v, d_att_ds_, a.att_p_fp32, attn_out_dst, batch_size, H, seq_len, head_dim_, attn_scale);
-        }
-        CUDA_CHECK(cudaGetLastError());
+        launch_flash_attn_fwd(a.q,
+                              a.k,
+                              a.v,
+                              attn_out_dst,
+                              is_mx ? a.attn_o_bf16 : nullptr,
+                              a.lse,
+                              batch_size,
+                              H,
+                              seq_len,
+                              head_dim_,
+                              attn_scale);
 
         CUDA_CHECK(cudaMemcpy(a.x_mid, a.x_in, static_cast<size_t>(N) * d * sizeof(float),
                               cudaMemcpyDeviceToDevice));
@@ -1141,6 +1629,7 @@ float Model1M::forward_backward(std::span<const uint32_t> h_x,
     if (h_y.size() != static_cast<size_t>(N)) {
         throw std::invalid_argument("h_y span length must equal batch_size * seq_len");
     }
+    check_token_ids(h_y, cfg_.vocab_size, "target");
     forward_internal(h_x, batch_size, seq_len);
 
     const int d = cfg_.d_model;
@@ -1149,7 +1638,6 @@ float Model1M::forward_backward(std::span<const uint32_t> h_x,
     const int V = cfg_.vocab_size;
     const float attn_scale = 1.0f / std::sqrt(static_cast<float>(head_dim_));
     const bool is_mx = (cfg_.precision == Precision::MXFP6);
-    const bool compact_att = (cfg_.precision != Precision::FP32);
 
     CUDA_CHECK(cudaMemcpy(d_y_, h_y.data(), h_y.size_bytes(), cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaMemset(d_loss_, 0, sizeof(float)));
@@ -1238,20 +1726,13 @@ float Model1M::forward_backward(std::span<const uint32_t> h_x,
                       d,
                       0.0f);
 
-        if (compact_att) {
-            causal_attn_bwd_dq_ds_kernel<__nv_bfloat16><<<batch_size * H * seq_len, kBlockSize>>>(
-                d_dx_tmp_, a.k, a.v, a.att_p_bf16, d_att_ds_, d_dq_, batch_size, H, seq_len, head_dim_, attn_scale);
-            CUDA_CHECK(cudaGetLastError());
-            causal_attn_bwd_dk_dv_kernel<__nv_bfloat16><<<batch_size * H * seq_len, kBlockSize>>>(
-                d_dx_tmp_, a.q, a.att_p_bf16, d_att_ds_, d_dk_, d_dv_, batch_size, H, seq_len, head_dim_);
-            CUDA_CHECK(cudaGetLastError());
+        // d_dx_tmp_ holds dO (gradient w.r.t. the attention output, [B, S, H * Dh]).
+        if (is_mx) {
+            launch_flash_attn_bwd(a.q, a.k, a.v, d_dx_tmp_, a.attn_o_bf16, a.lse, d_attn_dvec_,
+                                  d_dq_, d_dk_, d_dv_, batch_size, H, seq_len, head_dim_, attn_scale);
         } else {
-            causal_attn_bwd_dq_ds_kernel<float><<<batch_size * H * seq_len, kBlockSize>>>(
-                d_dx_tmp_, a.k, a.v, a.att_p_fp32, d_att_ds_, d_dq_, batch_size, H, seq_len, head_dim_, attn_scale);
-            CUDA_CHECK(cudaGetLastError());
-            causal_attn_bwd_dk_dv_kernel<float><<<batch_size * H * seq_len, kBlockSize>>>(
-                d_dx_tmp_, a.q, a.att_p_fp32, d_att_ds_, d_dk_, d_dv_, batch_size, H, seq_len, head_dim_);
-            CUDA_CHECK(cudaGetLastError());
+            launch_flash_attn_bwd(a.q, a.k, a.v, d_dx_tmp_, a.attn_out, a.lse, d_attn_dvec_,
+                                  d_dq_, d_dk_, d_dv_, batch_size, H, seq_len, head_dim_, attn_scale);
         }
 
         qkv_merge_rope_bwd_kernel<<<rope_blocks, kBlockSize>>>(
@@ -1297,6 +1778,7 @@ float Model1M::eval_loss(std::span<const uint32_t> h_x,
     if (h_y.size() != static_cast<size_t>(N)) {
         throw std::invalid_argument("h_y span length must equal batch_size * seq_len");
     }
+    check_token_ids(h_y, cfg_.vocab_size, "target");
     forward_internal(h_x, batch_size, seq_len);
     CUDA_CHECK(cudaMemcpy(d_y_, h_y.data(), h_y.size_bytes(), cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaMemset(d_loss_, 0, sizeof(float)));
@@ -1321,13 +1803,7 @@ std::vector<float> Model1M::forward_logits(std::span<const uint32_t> h_x,
     return out;
 }
 
-float Model1M::adamw_step(float lr,
-                          float weight_decay,
-                          float grad_clip,
-                          int step_1based,
-                          float beta1,
-                          float beta2,
-                          float eps) {
+float Model1M::compute_grad_norm() {
     CUDA_CHECK(cudaMemset(d_grad_norm_sq_, 0, sizeof(float)));
     const int norm_blocks =
         static_cast<int>(std::min<size_t>((layout_.total + kBlockSize - 1) / kBlockSize, 1024));
@@ -1336,7 +1812,34 @@ float Model1M::adamw_step(float lr,
 
     float norm_sq = 0.0f;
     CUDA_CHECK(cudaMemcpy(&norm_sq, d_grad_norm_sq_, sizeof(float), cudaMemcpyDeviceToHost));
-    const float grad_norm = std::sqrt(norm_sq);
+    return std::sqrt(norm_sq);
+}
+
+float Model1M::adamw_step(float lr,
+                          float weight_decay,
+                          float grad_clip,
+                          int step_1based,
+                          float beta1,
+                          float beta2,
+                          float eps) {
+    const float grad_norm = compute_grad_norm();
+    (void)apply_adamw(grad_norm, lr, weight_decay, grad_clip, step_1based, beta1, beta2, eps);
+    return grad_norm;
+}
+
+bool Model1M::apply_adamw(float grad_norm,
+                          float lr,
+                          float weight_decay,
+                          float grad_clip,
+                          int step_1based,
+                          float beta1,
+                          float beta2,
+                          float eps) {
+    // A NaN norm fails every comparison below and would disable clipping, writing NaN into
+    // every parameter and both moment buffers. Skip the update instead.
+    if (!std::isfinite(grad_norm)) {
+        return false;
+    }
 
     float clip_scale = 1.0f;
     if (grad_clip > 0.0f && grad_norm > grad_clip) {
@@ -1360,7 +1863,7 @@ float Model1M::adamw_step(float lr,
                                                 bias_corr2,
                                                 clip_scale);
     CUDA_CHECK(cudaGetLastError());
-    return grad_norm;
+    return true;
 }
 
 std::vector<uint32_t> Model1M::sample(std::span<const uint32_t> prompt,
@@ -1605,6 +2108,89 @@ uint64_t Model1M::load_relic_auto(const std::filesystem::path& path) {
     throw std::runtime_error("unrecognized Axino-1M relic magic: " + path.string());
 }
 
+void Model1M::save_checkpoint(const std::filesystem::path& path, const CheckpointMeta& meta) const {
+    Model1MCheckpointHeader hdr{};
+    hdr.vocab_size = static_cast<uint32_t>(cfg_.vocab_size);
+    hdr.d_model = static_cast<uint32_t>(cfg_.d_model);
+    hdr.n_layers = static_cast<uint32_t>(cfg_.n_layers);
+    hdr.n_heads = static_cast<uint32_t>(cfg_.n_heads);
+    hdr.d_ff = static_cast<uint32_t>(cfg_.d_ff);
+    hdr.seq_len = static_cast<uint32_t>(cfg_.seq_len);
+    hdr.rope_theta = cfg_.rope_theta;
+    hdr.precision = static_cast<uint32_t>(cfg_.precision);
+    hdr.sr_rng_state = sr_rng_state_;
+    hdr.total_steps = meta.total_steps;
+    hdr.micro_batch = meta.micro_batch;
+    hdr.n_microbatches = meta.n_microbatches;
+    hdr.data_seed = meta.data_seed;
+    hdr.step = meta.step;
+    hdr.skipped_steps = meta.skipped_steps;
+    hdr.total_params = layout_.total;
+
+    const std::vector<float> params = copy_params_to_host();
+    const std::vector<float> m = copy_adam_m_to_host();
+    const std::vector<float> v = copy_adam_v_to_host();
+    const size_t bytes = layout_.total * sizeof(float);
+    write_file_durably(path,
+                       {{&hdr, sizeof(hdr)}, {params.data(), bytes}, {m.data(), bytes}, {v.data(), bytes}});
+}
+
+CheckpointMeta Model1M::load_checkpoint(const std::filesystem::path& path) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) {
+        throw std::runtime_error("failed to open axino-1m checkpoint: " + path.string());
+    }
+    Model1MCheckpointHeader hdr{};
+    in.read(reinterpret_cast<char*>(&hdr), sizeof(hdr));
+    const Model1MCheckpointHeader expected{};
+    if (!in || std::memcmp(hdr.magic, expected.magic, sizeof(expected.magic)) != 0) {
+        throw std::runtime_error("invalid axino-1m checkpoint magic: " + path.string());
+    }
+    if (hdr.version != expected.version) {
+        throw std::runtime_error("unsupported axino-1m checkpoint version: " + path.string());
+    }
+    if (static_cast<int>(hdr.vocab_size) != cfg_.vocab_size || static_cast<int>(hdr.d_model) != cfg_.d_model ||
+        static_cast<int>(hdr.n_layers) != cfg_.n_layers || static_cast<int>(hdr.n_heads) != cfg_.n_heads ||
+        static_cast<int>(hdr.d_ff) != cfg_.d_ff || hdr.total_params != layout_.total) {
+        throw std::runtime_error("axino-1m checkpoint architecture mismatch: " + path.string());
+    }
+    if (static_cast<int>(hdr.seq_len) != cfg_.seq_len || hdr.rope_theta != cfg_.rope_theta) {
+        throw std::runtime_error("axino-1m checkpoint seq_len/rope_theta mismatch: " + path.string());
+    }
+    if (hdr.precision != static_cast<uint32_t>(cfg_.precision)) {
+        throw std::runtime_error(std::string("axino-1m checkpoint precision mismatch (run uses ") +
+                                 precision_name(cfg_.precision) + "): " + path.string());
+    }
+    const size_t bytes = layout_.total * sizeof(float);
+    if (std::filesystem::file_size(path) != sizeof(hdr) + 3 * bytes) {
+        throw std::runtime_error("axino-1m checkpoint has the wrong size (truncated?): " + path.string());
+    }
+
+    std::vector<float> params(layout_.total);
+    std::vector<float> m(layout_.total);
+    std::vector<float> v(layout_.total);
+    in.read(reinterpret_cast<char*>(params.data()), static_cast<std::streamsize>(bytes));
+    in.read(reinterpret_cast<char*>(m.data()), static_cast<std::streamsize>(bytes));
+    in.read(reinterpret_cast<char*>(v.data()), static_cast<std::streamsize>(bytes));
+    if (!in) {
+        throw std::runtime_error("truncated axino-1m checkpoint: " + path.string());
+    }
+
+    set_params_from_host(params);
+    CUDA_CHECK(cudaMemcpy(d_m_, m.data(), bytes, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_v_, v.data(), bytes, cudaMemcpyHostToDevice));
+    sr_rng_state_ = hdr.sr_rng_state;
+
+    return CheckpointMeta{
+        .step = hdr.step,
+        .skipped_steps = hdr.skipped_steps,
+        .total_steps = hdr.total_steps,
+        .micro_batch = hdr.micro_batch,
+        .n_microbatches = hdr.n_microbatches,
+        .data_seed = hdr.data_seed,
+    };
+}
+
 std::vector<float> Model1M::copy_params_to_host() const {
     std::vector<float> out(layout_.total);
     CUDA_CHECK(cudaMemcpy(out.data(), d_params_, layout_.total * sizeof(float), cudaMemcpyDeviceToHost));
@@ -1614,6 +2200,18 @@ std::vector<float> Model1M::copy_params_to_host() const {
 std::vector<float> Model1M::copy_grads_to_host() const {
     std::vector<float> out(layout_.total);
     CUDA_CHECK(cudaMemcpy(out.data(), d_grads_, layout_.total * sizeof(float), cudaMemcpyDeviceToHost));
+    return out;
+}
+
+std::vector<float> Model1M::copy_adam_m_to_host() const {
+    std::vector<float> out(layout_.total);
+    CUDA_CHECK(cudaMemcpy(out.data(), d_m_, layout_.total * sizeof(float), cudaMemcpyDeviceToHost));
+    return out;
+}
+
+std::vector<float> Model1M::copy_adam_v_to_host() const {
+    std::vector<float> out(layout_.total);
+    CUDA_CHECK(cudaMemcpy(out.data(), d_v_, layout_.total * sizeof(float), cudaMemcpyDeviceToHost));
     return out;
 }
 

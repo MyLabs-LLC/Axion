@@ -120,7 +120,7 @@ printf -v STEP_ID '%08d' "$STEP"
 while :; do
   ready=1
   for stage in 0 1 2; do
-    remote="$ROOT/relics/$RUN_NAME/stage${stage}-step${STEP_ID}.pt"
+    remote="$ROOT/output/relics/$RUN_NAME/stage${stage}-step${STEP_ID}.pt"
     if ! ssh -o BatchMode=yes -o ConnectTimeout=8 "${HOSTS[$stage]}" \
       "test -f \"$remote\""; then
       ready=0
@@ -135,7 +135,7 @@ while :; do
 done
 
 cd "$ROOT"
-OUT="hf_export/${RUN_NAME}-step${STEP}"
+OUT="output/hf_export/${RUN_NAME}-step${STEP}"
 if [[ -e $OUT && ! -f "$OUT/axion_export_manifest.json" ]]; then
   echo "incomplete existing export at $OUT; remove it before retrying" >&2
   exit 1

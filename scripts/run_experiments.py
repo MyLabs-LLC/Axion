@@ -145,7 +145,7 @@ def sync_trial_config(config_path: Path, log_path: Path) -> subprocess.Completed
 def extract_run_dir(output: str) -> str | None:
     for line in reversed(output.splitlines()):
         line = line.strip()
-        if line.startswith("runs/"):
+        if line.startswith("output/runs/") or line.startswith("runs/"):
             return line
     return None
 
@@ -296,8 +296,8 @@ def main() -> None:
     parser.add_argument("--start-index", type=int, default=0)
     parser.add_argument("--steps", type=int, default=1)
     parser.add_argument("--val-batches", type=int, default=2)
-    parser.add_argument("--out-dir", default="experiments")
-    parser.add_argument("--tracking-uri", default="sqlite:///mlflow.db")
+    parser.add_argument("--out-dir", default="output/experiments")
+    parser.add_argument("--tracking-uri", default="sqlite:///output/mlflow.db")
     parser.add_argument("--experiment-name", default="axion-25m-subhalo")
     parser.add_argument("--sync", action="store_true")
     parser.add_argument("--local-cpu", action="store_true")
@@ -407,7 +407,7 @@ def main() -> None:
                     mlflow.log_metric(key, summary[key])
                 mlflow.log_artifact(str(Path(run_dir) / "metrics.jsonl"))
 
-            relic_dir = Path("relics") / Path(run_dir).name
+            relic_dir = Path("output/relics") / Path(run_dir).name
             merge_log = trial_dir / "merge.log"
             merge_proc = run_command(
                 ["uv", "run", "scripts/merge_ckpt.py", str(relic_dir), "--config", str(config_path)],

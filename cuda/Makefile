@@ -17,7 +17,8 @@ else
   INTEL_CPU_FLAGS := -std=c++20 -O3 -mavx2 -mfma -mf16c -fopenmp -fno-math-errno -Wall -Wextra -Iinclude
 endif
 
-BUILD_DIR := build
+ROOT_DIR := $(abspath ..)
+BUILD_DIR := $(ROOT_DIR)/output/cuda/build
 TRAIN_1P_BIN := $(BUILD_DIR)/axino-1p
 TRAIN_BIGRAM_BIN := $(BUILD_DIR)/axino-bigram
 TRAIN_1M_BIN := $(BUILD_DIR)/axino-1m
@@ -122,38 +123,38 @@ $(TEST_INFER_BIN): tests/test_infer.cu src/model_1m.cu include/infer_cuda.cuh in
 	$(NVCC) $(NVCCFLAGS) tests/test_infer.cu src/model_1m.cu -lcublas -o $@
 
 run: $(TRAIN_1P_BIN)
-	./$(TRAIN_1P_BIN) --steps 100
+	cd $(ROOT_DIR) && $(TRAIN_1P_BIN) --steps 100
 
 run-bigram: $(TRAIN_BIGRAM_BIN)
-	./$(TRAIN_BIGRAM_BIN) --allow-synthetic --steps 50
+	cd $(ROOT_DIR) && $(TRAIN_BIGRAM_BIN) --allow-synthetic --steps 50
 
 run-1m: $(TRAIN_1M_BIN)
-	./$(TRAIN_1M_BIN) --allow-synthetic --steps 20 --micro-batch 4 --n-microbatches 2 --seq-len 256 --sample-tokens 32
+	cd $(ROOT_DIR) && $(TRAIN_1M_BIN) --allow-synthetic --steps 20 --micro-batch 4 --n-microbatches 2 --seq-len 256 --sample-tokens 32
 
 run-cpu: $(CPU_BIN)
-	./$(CPU_BIN) --model 1m --precision fp6 --allow-synthetic --steps 10 --micro-batch 2 --n-microbatches 2 --seq-len 128 --sample-tokens 32
+	cd $(ROOT_DIR) && $(CPU_BIN) --model 1m --precision fp6 --allow-synthetic --steps 10 --micro-batch 2 --n-microbatches 2 --seq-len 128 --sample-tokens 32
 
 test-cpu: $(TEST_HOST_BIN) $(TEST_BENCH_BIN) $(TEST_CPU_BIN)
-	./$(TEST_HOST_BIN)
-	./$(TEST_BENCH_BIN)
-	./$(TEST_CPU_BIN)
+	$(TEST_HOST_BIN)
+	$(TEST_BENCH_BIN)
+	$(TEST_CPU_BIN)
 
 ifeq ($(UNAME_S),Darwin)
 test: test-cpu $(INFER_APPLE_BIN) $(BENCH_BIN)
 else
 test: $(TEST_HOST_BIN) $(TEST_BENCH_BIN) $(TEST_CPU_BIN) $(TEST_1P_BIN) $(TEST_BIGRAM_BIN) $(TEST_1M_BIN) $(TEST_FP6_BIN) $(TEST_INFER_BIN)
-	./$(TEST_HOST_BIN)
-	./$(TEST_BENCH_BIN)
-	./$(TEST_CPU_BIN)
-	./$(TEST_1P_BIN)
-	./$(TEST_BIGRAM_BIN)
-	./$(TEST_1M_BIN)
-	./$(TEST_FP6_BIN)
-	./$(TEST_INFER_BIN)
+	$(TEST_HOST_BIN)
+	$(TEST_BENCH_BIN)
+	$(TEST_CPU_BIN)
+	$(TEST_1P_BIN)
+	$(TEST_BIGRAM_BIN)
+	$(TEST_1M_BIN)
+	$(TEST_FP6_BIN)
+	$(TEST_INFER_BIN)
 endif
 
 check-host: $(TEST_HOST_BIN)
-	./$(TEST_HOST_BIN)
+	$(TEST_HOST_BIN)
 
 clean:
 	rm -rf $(BUILD_DIR)

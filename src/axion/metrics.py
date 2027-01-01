@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 
 
-def new_run_dir(root: str = "runs", name: str | None = None) -> Path:
+def new_run_dir(root: str = "output/runs", name: str | None = None) -> Path:
     run_dir = Path(root) / (name or time.strftime("%Y%m%d-%H%M%S"))
     run_dir.mkdir(parents=True, exist_ok=False)
     return run_dir

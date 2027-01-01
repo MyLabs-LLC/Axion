@@ -22,7 +22,7 @@
 | **dark photon** | Hypothesized force carrier of the dark sector | The transport layer (`dark_photon.py`). Every byte between machos flows through it |
 | **the Portal** | The coupling between the dark sector and the Standard Model (e.g. the *axion portal*) | The serving gateway — where the model couples to the visible world (OpenAI-compatible API) |
 | **haloscope** | Resonant cavity converting axions → photons (ADMX, Univ. of Washington) | The sampling tool: point it at a relic, photons (tokens) come out (`haloscope.py`) |
-| **relic** | Relic abundance — the dark matter left over from the early universe | A checkpoint (`relics/`). relic-0 = **"PQ"**, the initialized-but-untrained state |
+| **relic** | Relic abundance — the dark matter left over from the early universe | A checkpoint (`output/relics/`). relic-0 = **"PQ"**, the initialized-but-untrained state |
 | **rotation curve** | Rubin's flat galaxy rotation curves — the evidence for invisible mass | The run report proving invisible work happened (`rotation_curve.py`) |
 | **standard candles** | Type Ia supernovae — fixed-brightness references that revealed dark energy | The fixed eval/benchmark suite (never changes mid-experiment) |
 | **Hubble tension** | Disagreement between measurements of the cosmic expansion rate | Drift between subhalo replicas, measured at every lensing event (logged metric) |
@@ -51,7 +51,7 @@ Blockers          : no active 1B blocker; original M1 parity and 100M-token acce
 1. Read this whole file before writing code. Work strictly milestone by milestone (M0 → M1 → ...).
 2. Before implementing a milestone, post a short plan (files to create, interfaces) and confirm.
 3. A milestone is DONE only when its acceptance criteria pass AND `pytest -q` is green AND a
-   `runs/<timestamp>/metrics.jsonl` exists proving the numbers. Update STATUS above.
+   `output/runs/<timestamp>/metrics.jsonl` exists proving the numbers. Update STATUS above.
 4. Never touch two milestones in one change set. Never add a dependency without asking.
 5. If a design decision here conflicts with reality on the machines, stop and surface it —
    do not silently work around it.
@@ -177,8 +177,8 @@ axion/
     test_parity.py           # THE DIRECT-DETECTION GATE: pipeline == single-process, fp32, ≤1e-4 rel
     test_quant.py            # int8 pseudo-gradient roundtrip error bounds
   data/                      # gitignored; the CMB + tokenizer, rsynced to all machos
-  relics/                    # gitignored; checkpoints (relic-0 "PQ", per-stage shards, merged)
-  runs/                      # gitignored; one dir per run with metrics.jsonl
+  output/relics/                    # gitignored; checkpoints (relic-0 "PQ", per-stage shards, merged)
+  output/runs/                      # gitignored; one dir per run with metrics.jsonl
 ```
 
 ## 6. Environment
@@ -271,7 +271,7 @@ misalignment mechanism set the axion field's initial value; M0 sets ours.
 - Train `axion-1m` for the full 100 M tokens on one 3090 (expect minutes, not hours;
   tiny models are kernel-launch-bound — record whatever tokens/s you get).
 - **Done when:** step-0 loss ≈ 8.32; smooth decreasing loss; val CE evaluated every 100 steps
-  on the fixed holdout; relic save + resume works bit-exact; `runs/*/metrics.jsonl` written;
+  on the fixed holdout; relic save + resume works bit-exact; `output/runs/*/metrics.jsonl` written;
   `haloscope.py` produces recognizably English babble from the final relic.
 
 ### M1 — "Subhalo-0": 3-stage pipeline across the LAN  ← the current goal
@@ -289,7 +289,7 @@ Purpose: the model physically split across all three machos, trained on FineWeb-
            --master-addr=192.168.1.101 --master-port=29500 \
            -m axion.train_pipeline --config configs/axion_1m.yaml
   ```
-- Checkpointing: each stage saves its own shard + manifest under `relics/<run>/`;
+- Checkpointing: each stage saves its own shard + manifest under `output/relics/<run>/`;
   `scripts/merge_ckpt.py` reassembles a single-GPU relic for the haloscope and evals.
 - **Done when:**
   1. **The direct-detection gate (the important one):** fp32 + deterministic algs, same
@@ -361,7 +361,7 @@ The Bullet Cluster's dark matter sailed straight through a cluster collision. So
 
 ## 11. Instrumentation (non-negotiable)
 
-`runs/<ts>/metrics.jsonl`, one line per step: step, loss, lr, tokens_per_s, bytes_tx/rx per
+`output/runs/<ts>/metrics.jsonl`, one line per step: step, loss, lr, tokens_per_s, bytes_tx/rx per
 link, bubble_frac, per-stage fwd/bwd ms, gpu_mem_mb; from M2: lensing_ms, lensing_bytes,
 inner_step, **hubble_tension**. The **Big Rip guard** in `metrics.py` halts the run and
 alerts when loss exceeds 3× its trailing-window median or a grad norm goes NaN (thresholds
@@ -420,9 +420,9 @@ uv run -m axion.train_single --config configs/axion_1m.yaml
 ./scripts/launch_m1.sh configs/axion_1m.yaml
 
 # results
-uv run scripts/rotation_curve.py runs/<ts>
-uv run scripts/merge_ckpt.py relics/<run>
-uv run scripts/haloscope.py relics/<run>/merged.pt
+uv run scripts/rotation_curve.py output/runs/<ts>
+uv run scripts/merge_ckpt.py output/relics/<run>
+uv run scripts/haloscope.py output/relics/<run>/merged.pt
 ```
 
 ## 16. Research backlog (post-M5 / open questions)

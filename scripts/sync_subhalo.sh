@@ -16,6 +16,7 @@ for host in "${HOSTS[@]:1}"; do
     --exclude '.venv/' \
     --exclude '.pytest_cache/' \
     --exclude '__pycache__/' \
+    --exclude 'output/' \
     --exclude 'data/' \
     --exclude 'runs/' \
     --exclude 'relics/' \

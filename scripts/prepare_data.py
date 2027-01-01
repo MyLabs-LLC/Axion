@@ -14,6 +14,9 @@ from huggingface_hub import hf_hub_download, list_repo_files
 
 from axion.data import normalize_dataset_prefix
 
+from _bootstrap import load_repo_env, resolve_repo_path
+from train_tokenizer import train_tokenizer
+
 
 DATASET_REPO = "HuggingFaceFW/fineweb-edu"
 DATASET_PREFIX = "sample/10BT/"
@@ -82,7 +85,9 @@ def main() -> None:
     parser.add_argument("--progress-every-chunks", type=int, default=100)
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--resume-tokens", type=int, default=None)
+    parser.add_argument("--force", action="store_true")
     args = parser.parse_args()
+    load_repo_env()
     dataset_prefix = normalize_dataset_prefix(args.dataset_prefix)
 
     train_tokens = args.train_tokens if args.train_tokens is not None else args.tokens - args.val_tokens
@@ -91,13 +96,53 @@ def main() -> None:
     if args.chunk_size <= 0 or args.progress_every_chunks <= 0:
         raise ValueError("chunk and progress intervals must be positive")
 
-    out = Path(args.out)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    meta_path = Path(args.meta)
-    progress_path = Path(args.progress) if args.progress else Path(f"{out}.progress.json")
-    tokenizer_path = Path(args.tokenizer)
+    out = resolve_repo_path(args.out)
+    meta_path = resolve_repo_path(args.meta)
+    tokenizer_path = resolve_repo_path(args.tokenizer)
+    shard_cache_dir = resolve_repo_path(args.shard_cache_dir)
+    assert out is not None and meta_path is not None and tokenizer_path is not None
+    progress_path = resolve_repo_path(args.progress) if args.progress else Path(f"{out}.progress.json")
+    assert progress_path is not None
+
     if not tokenizer_path.exists():
-        raise FileNotFoundError(f"missing tokenizer at {tokenizer_path}; run scripts/train_tokenizer.py first")
+        prefix = tokenizer_path.name[: -len(".model")] if tokenizer_path.name.endswith(".model") else "axion4k"
+        print(f"tokenizer missing at {tokenizer_path}; training it now", flush=True)
+        train_tokenizer(tokenizer_path.parent, prefix=prefix)
+
+    expected_bytes = args.tokens * np.dtype(np.uint16).itemsize
+    if (
+        not args.force
+        and not args.resume
+        and out.exists()
+        and meta_path.exists()
+        and progress_path.exists()
+        and out.stat().st_size == expected_bytes
+    ):
+        progress = json.loads(progress_path.read_text(encoding="utf-8"))
+        stored_prefix = normalize_dataset_prefix(str(progress.get("dataset_prefix", DATASET_PREFIX)))
+        if stored_prefix != dataset_prefix:
+            print(
+                f"existing corpus prefix {stored_prefix} != {dataset_prefix}; rebuilding {out}",
+                flush=True,
+            )
+        elif progress.get("completed") and int(progress.get("tokens_written", -1)) == args.tokens:
+            print(f"corpus already complete: {out} ({expected_bytes} bytes)", flush=True)
+            return
+
+    resume = args.resume
+    if not args.force and not resume and progress_path.exists() and out.exists():
+        progress = json.loads(progress_path.read_text(encoding="utf-8"))
+        stored_prefix = normalize_dataset_prefix(str(progress.get("dataset_prefix", DATASET_PREFIX)))
+        if stored_prefix != dataset_prefix:
+            print(
+                f"interrupted corpus prefix {stored_prefix} != {dataset_prefix}; rebuilding {out}",
+                flush=True,
+            )
+        elif not progress.get("completed"):
+            print(f"found interrupted progress at {progress_path}; resuming", flush=True)
+            resume = True
+
+    out.parent.mkdir(parents=True, exist_ok=True)
 
     tokenizer = spm.SentencePieceProcessor()
     tokenizer.load(str(tokenizer_path))
@@ -106,7 +151,7 @@ def main() -> None:
     tokenizer_hash = file_sha256(tokenizer_path)
 
     resume_at = 0
-    if args.resume:
+    if resume:
         if not out.exists():
             raise FileNotFoundError(f"cannot resume missing token file: {out}")
         if progress_path.exists():
@@ -177,7 +222,7 @@ def main() -> None:
         print(f"{action}: {pos:,}/{args.tokens:,}", flush=True)
 
     buffer: list[int] = []
-    for text in iter_fineweb_texts(dataset_prefix, args.shard_cache_dir):
+    for text in iter_fineweb_texts(dataset_prefix, shard_cache_dir):
         buffer.extend(tokenizer.encode(text, out_type=int))
         buffer.append(tokenizer.eos_id())
         docs += 1

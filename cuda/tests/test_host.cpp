@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -108,6 +109,115 @@ void test_metrics_and_big_rip_guard() {
     std::filesystem::remove_all(tmp_dir);
 }
 
+size_t count_lines(const std::filesystem::path& path) {
+    std::ifstream in(path);
+    size_t n = 0;
+    std::string line;
+    while (std::getline(in, line)) {
+        ++n;
+    }
+    return n;
+}
+
+std::string read_file(const std::filesystem::path& path) {
+    std::ifstream in(path);
+    return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+}
+
+void test_metrics_val_rows_skips_and_resume() {
+    const std::filesystem::path tmp_dir =
+        std::filesystem::temp_directory_path() / "axino_metrics_resume_test";
+    std::filesystem::remove_all(tmp_dir);
+    {
+        axino::JsonlLogger logger(tmp_dir, 3.0);
+        for (int i = 0; i < 25; ++i) {
+            axino::StepMetrics m{.step = i, .optimizer_step = i + 1, .loss = 1.0, .lr = 0.1};
+            if (i == 9) {
+                m.val_loss = 1.25;
+                m.val_ppl = 3.49;
+            }
+            logger.log(m);
+        }
+        // A skipped (non-finite) step is recorded with JSON nulls and never enters the Big Rip window.
+        logger.write(axino::StepMetrics{
+            .step = 25,
+            .optimizer_step = 26,
+            .loss = std::numeric_limits<double>::quiet_NaN(),
+            .grad = std::numeric_limits<double>::infinity(),
+            .skipped = true,
+        });
+    }
+    const auto metrics_path = tmp_dir / "metrics.jsonl";
+    const std::string text = read_file(metrics_path);
+    expect(text.find("\"val_loss\": 1.25") != std::string::npos && text.find("\"val_ppl\": 3.49") != std::string::npos,
+           "validation loss must be written into the step row");
+    expect(text.find("\"loss\": null") != std::string::npos && text.find("\"grad\": null") != std::string::npos &&
+               text.find("\"skipped\": true") != std::string::npos,
+           "skipped rows must write non-finite values as JSON null");
+    expect(text.find("nan") == std::string::npos && text.find("inf") == std::string::npos,
+           "metrics.jsonl must stay valid JSON (no nan/inf literals)");
+    expect(count_lines(metrics_path) == 26, "expected 26 metrics rows");
+
+    {
+        // Resuming after 20 completed steps drops later rows and re-arms the Big Rip guard at once.
+        axino::JsonlLogger logger(tmp_dir, 3.0);
+        logger.resume_at(20);
+        expect(count_lines(metrics_path) == 20, "resume_at(20) must keep exactly 20 rows");
+        expect(logger.guard_window_size() == 20, "resume must refill the Big Rip window from kept rows");
+        bool caught_spike = false;
+        try {
+            logger.log(axino::StepMetrics{.step = 20, .optimizer_step = 21, .loss = 3.5});
+        } catch (const axino::BigRipError&) {
+            caught_spike = true;
+        }
+        expect(caught_spike, "resumed run must detect a loss spike on its first step");
+        logger.resume_at(0);
+        expect(count_lines(metrics_path) == 0, "resume_at(0) must start an empty metrics file");
+    }
+    std::filesystem::remove_all(tmp_dir);
+}
+
+void test_token_source_rejects_out_of_vocab_ids() {
+    const std::filesystem::path tmp_dir =
+        std::filesystem::temp_directory_path() / "axino_data_vocab_test";
+    std::filesystem::remove_all(tmp_dir);
+    std::filesystem::create_directories(tmp_dir);
+
+    const auto bin16 = tmp_dir / "u16.bin";
+    {
+        std::vector<uint16_t> toks = {1, 2, 3, 4, 5000, 6, 7, 8};
+        std::ofstream out(bin16, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(toks.data()),
+                  static_cast<std::streamsize>(toks.size() * sizeof(uint16_t)));
+    }
+    axino::TokenSource src16(bin16, 4096, axino::TokenDtype::Uint16, 0);
+    std::vector<uint32_t> out(4);
+    src16.read_split(0, 4, false, out);
+    expect(out[3] == 4, "in-range uint16 tokens must read unchanged");
+    bool caught16 = false;
+    try {
+        src16.read_split(2, 4, false, out);
+    } catch (const std::runtime_error& ex) {
+        caught16 = std::string(ex.what()).find("5000") != std::string::npos;
+    }
+    expect(caught16, "uint16 token >= vocab_size must raise (no silent modulo)");
+
+    const auto bin8 = tmp_dir / "u8.bin";
+    {
+        std::ofstream out8(bin8, std::ios::binary);
+        out8 << "Hello";  // 'H' = 72
+    }
+    axino::TokenSource src8(bin8, 64, axino::TokenDtype::Uint8, 0);
+    bool caught8 = false;
+    try {
+        src8.read_split(0, 3, false, out);
+    } catch (const std::runtime_error&) {
+        caught8 = true;
+    }
+    expect(caught8, "uint8 byte >= vocab_size must raise");
+    std::filesystem::remove_all(tmp_dir);
+}
+
 void test_mmap_token_source_uint16_and_uint8() {
     const std::filesystem::path tmp_dir =
         std::filesystem::temp_directory_path() / "axino_data_test";
@@ -191,7 +301,9 @@ int main() {
         test_config_parsing();
         test_relic_roundtrip_and_corruption();
         test_metrics_and_big_rip_guard();
+        test_metrics_val_rows_skips_and_resume();
         test_mmap_token_source_uint16_and_uint8();
+        test_token_source_rejects_out_of_vocab_ids();
         test_metal_erf_formula_accuracy();
         std::printf("ALL AXINO C++20 HOST TESTS PASSED\n");
         return 0;

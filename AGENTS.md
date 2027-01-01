@@ -34,7 +34,7 @@ Physics terms appear in prose, milestones, logs, and operational scripts; **core
 - **Subhalo (`Subhalo-0`)**: a 3-node LAN cluster holding one pipeline-sharded replica (`scripts/sync_subhalo.sh`).
 - **macho (`macho0`..`macho2`)**: individual GPU node (`oblivion`, `oblivion1`, `oblivion2`).
 - **dark photon**: P2P transport wrapper (`src/axion/dark_photon.py`).
-- **relic**: checkpoint (`relics/`); `relic-0-PQ` is the untrained initialized state.
+- **relic**: checkpoint (`output/relics/`); `relic-0-PQ` is the untrained initialized state.
 - **misalignment**: weight initialization (`misalignment_init` in `src/axion/model.py`).
 - **haloscope**: autoregressive checkpoint sampler (`scripts/haloscope.py`).
 - **rotation curve**: metrics summary script (`scripts/rotation_curve.py`).
@@ -70,7 +70,7 @@ systemd/               # User unit systemd/axion-1b-pretrain.service for resilie
 tests/                 # 9 CPU-only pytest files (22 tests) covering contracts, params, HF parity, and supervision
 ```
 
-**Gitignored local runtime directories (never commit):** `data/`, `relics/`, `runs/`, `experiments/`, `reports/`, `hf_export/`, `mlruns/`, `mlartifacts/`, `mlflow.db`, `cuda/build/`, `*.pt`, `*.safetensors`, `*.bin`, `*.sqlite`.
+**Gitignored local runtime directories (never commit):** `data/` for corpora/tokenizers, and `output/` for runs, relics, reports, builds, and other generated artifacts. Deleting `output/` does not remove `data/`.
 
 ---
 
@@ -115,6 +115,7 @@ All configs use `optimizer: adamw`, `betas: [0.9, 0.95]`, `lr_schedule: cosine`,
 - When `meta_path` is configured, `TokenSource` strictly enforces exact token count, `source == "HuggingFaceFW/fineweb-edu"`, `config == normalize_dataset_prefix(dataset_prefix).strip("/").replace("/", "-")`, `dtype == "uint16"`, `tokenizer_vocab_size == model.vocab_size`, and (when `tokenizer_path` is set) exact `tokenizer_sha256`.
 - `batch_for_step()` is stateless and closed-form from `(step, microbatch, micro_batch, n_microbatches, seq_len, seed, split_tokens)`. Changing batch/seq/seed/corpus size changes the resumed token stream.
 - `prepare_data.py --resume` replays the FineWeb-Edu stream from token 0 and verifies exact prefix equality (`np.array_equal`) up to the chunk-aligned resume point before appending.
+- `scripts/prepare_rung_corpora.py` builds per-rung FineWeb-Edu corpora under `data/rungs/<regime>/<rung>.bin` from `sample/100BT`: each train split matches that rung's Smoke (`2×`), Chinchilla (`20×`), Overtrain (`50×`), or Supertrain (`100×`) token budget, `--regime all` prepares every regime, and every rung shares the same 10M-token held-out validation tail. Existing `sample/10BT` ladder corpora are rebuilt when the stored prefix does not match.
 
 ### Distributed Pipeline & Comms (`src/axion/train_pipeline.py`, `src/axion/dark_photon.py`)
 - Hard-coded to `world == 3` (`stage_01_group = [0, 1]`, `stage_12_group = [1, 2]`, plus a dedicated Gloo `control_group` when using NCCL).
@@ -123,9 +124,9 @@ All configs use `optimizer: adamw`, `betas: [0.9, 0.95]`, `lr_schedule: cosine`,
 - **LR warmup indexing:** `learning_rate(step, total_steps, cfg)` is 0-indexed and returns `lr * (step + 1) / warmup_steps` for `step < warmup_steps` (never 0 at step 0). `total_steps` comes from `--steps`, so keep `--steps` consistent across resumes.
 
 ### Checkpointing, Supervision & Lock Semantics
-- Periodic checkpoints save atomically (`.tmp` → `.replace()`) as `relics/<run>/stage{rank}-step{step:08d}.pt` containing model, optimizer, and CPU/CUDA RNG states.
-- `scripts/run_week_training.py --resume-training` discovers checkpoints across all 3 hosts and resumes from `newest_common_checkpoint()` (`src/axion/checkpoints.py`); rank 0 calls `truncate_metrics_after_step()` before appending to `runs/<run>/metrics.jsonl`.
-- **Exit code `75` lock contract:** `scripts/launch_m1.sh` holds a non-blocking `flock -n` on `runs/<run>/.launch.lock` and exits `75` if already running; `run_week_training.py` treats `75` as `already_running` and exits `0`; `systemd/axion-1b-pretrain.service` sets `RestartPreventExitStatus=75`. Never alter exit code `75`.
+- Periodic checkpoints save atomically (`.tmp` → `.replace()`) as `output/relics/<run>/stage{rank}-step{step:08d}.pt` containing model, optimizer, and CPU/CUDA RNG states.
+- `scripts/run_week_training.py --resume-training` discovers checkpoints across all 3 hosts and resumes from `newest_common_checkpoint()` (`src/axion/checkpoints.py`); rank 0 calls `truncate_metrics_after_step()` before appending to `output/runs/<run>/metrics.jsonl`.
+- **Exit code `75` lock contract:** `scripts/launch_m1.sh` holds a non-blocking `flock -n` on `output/runs/<run>/.launch.lock` and exits `75` if already running; `run_week_training.py` treats `75` as `already_running` and exits `0`; `systemd/axion-1b-pretrain.service` sets `RestartPreventExitStatus=75`. Never alter exit code `75`.
 - **Supervisor adoption contract (`scripts/supervise_existing_training.sh`):** Adopts live runs via `pgrep -f "axion\.train_pipeline.*--run-name[[:space:]]+${RUN_NAME}"` and checks completion from the last line of `metrics.jsonl` using `sed -nE 's/.*"optimizer_step": ([0-9]+).*/\1/p'`. Preserve both the CLI argument pattern and JSON spacing (`"optimizer_step": N`).
 
 ### Hugging Face Export (`src/axion/hf/`, `scripts/export_hf.py`, `scripts/publish_hf_checkpoint.sh`)
@@ -154,10 +155,10 @@ All configs use `optimizer: adamw`, `betas: [0.9, 0.95]`, `lr_schedule: cosine`,
    - `scripts/train_tokenizer.py` takes `--out-dir` and `--prefix` (not `--model-prefix` as shown in `README.md`) and hardcodes `DATASET_PREFIX = "sample/10BT/"`.
    - `scripts/merge_ckpt.py` merges `--kind final` or `--kind relic-0-PQ` only (not periodic `step*` shards; use `scripts/export_hf.py` for periodic steps).
 6. **Sync & Process-Cleanup Hazards:**
-   - `scripts/sync_subhalo.sh` uses `rsync -az --delete` (excluding runtime dirs like `data/`, `relics/`, `experiments/`).
+   - `scripts/sync_subhalo.sh` uses `rsync -az --delete` (excluding runtime dirs like `data/`, `output/`, `output/relics/`, `output/experiments/`).
    - `run_week_training.py --sync-data` rsyncs all of `data/` without `--delete` — avoid leaving stray large files or `.fineweb_shards` inside `data/`.
    - `launch_m1.sh`'s signal trap kills local SSH clients without allocating a remote TTY, so manual `Ctrl-C` outside `systemd` can leave remote `torchrun` processes running.
-   - `scripts/run_experiments.py` deletes `relics/<run>` after each trial unless `--keep-relics` is passed, and `kill -9`s remote `axion.train_pipeline` processes on launch timeout.
+   - `scripts/run_experiments.py` deletes `output/relics/<run>` after each trial unless `--keep-relics` is passed, and `kill -9`s remote `axion.train_pipeline` processes on launch timeout.
 7. **Big Rip Warmup Blind Spot:** `JsonlLogger.losses` is not repopulated from `metrics.jsonl` on resume, so the 3× trailing-median divergence guard only activates after 20 resumed steps (NaN/Inf guard is always active).
 8. **Hardcoded Ops Paths vs. Configurable Library Code:** `systemd/axion-1b-pretrain.service` and `scripts/verify_cuda_stack.sh` reference `/home/lence/MyLabs-LLC/Axion`; `launch_m1.sh` / `setup_node.sh` default `UV` to `/home/lence/.local/bin/uv`. Keep `src/axion/` completely free of hardcoded machine-local paths.
 
@@ -182,7 +183,7 @@ All configs use `optimizer: adamw`, `betas: [0.9, 0.95]`, `lr_schedule: cosine`,
 Use the repository-managed `uv` environment:
 
 ```bash
-uv sync --extra dev                                         # install/update deps + pytest
+make install                                                # uv + Python 3.14, C++20/CUDA toolchain, Axino build
 uv run pytest -q                                            # run test suite (all CPU-only)
 uv run python -m py_compile scripts/*.py src/axion/*.py src/axion/hf/*.py
 ```
@@ -201,15 +202,15 @@ CUDA_VISIBLE_DEVICES='' uv run torchrun --standalone --nproc-per-node=3 \
 ./scripts/launch_m1.sh configs/axion_1m.yaml
 
 # Merge, evaluate, sample, and summarize a completed run
-uv run scripts/merge_ckpt.py relics/<run> --config configs/axion_250m.yaml
-uv run scripts/evaluate_relic.py relics/<run>/merged.pt --config configs/axion_250m.yaml --batches 4
-uv run scripts/haloscope.py relics/<run>/merged.pt --config configs/axion_250m.yaml --prompt "The universe"
-uv run scripts/rotation_curve.py runs/<run>
+uv run scripts/merge_ckpt.py output/relics/<run> --config configs/axion_250m.yaml
+uv run scripts/evaluate_relic.py output/relics/<run>/merged.pt --config configs/axion_250m.yaml --batches 4
+uv run scripts/haloscope.py output/relics/<run>/merged.pt --config configs/axion_250m.yaml --prompt "The universe"
+uv run scripts/rotation_curve.py output/runs/<run>
 
 # Zero-shot benchmarks (pinned lm-eval)
 uv run --with lm-eval==0.4.12 scripts/evaluate_benchmarks.py \
-  --relic relics/<run>/merged.pt --config configs/axion_250m.yaml \
-  --tokenizer data/tokenizer/axion16k.model --out reports/axion_250m_benchmarks.json
+  --relic output/relics/<run>/merged.pt --config configs/axion_250m.yaml \
+  --tokenizer data/tokenizer/axion16k.model --out output/reports/axion_250m_benchmarks.json
 
 # Export a retained periodic distributed checkpoint to Hugging Face format
 uv run --extra export scripts/export_hf.py \
@@ -231,7 +232,7 @@ uv run --extra export scripts/export_hf.py \
 - **Rung 0 — `axino-1p` (`cuda/include/model_1p.cuh`, `cuda/src/{model_1p,train_single}.cu`, `cuda/include/{config,relic}.hpp`):** Single scalar GPU weight `w` (`1` `float`), fused MSE/grad reduction kernel, clipped SGD, atomic `AXINO1P` relic, supports synthetic or FineWeb-Edu `--data`.
 - **Rung 1 — `axino-bigram` (`cuda/include/model_bigram.cuh`, `cuda/src/{model_bigram,train_bigram}.cu`):** `V × V` next-token LM with fused softmax + cross-entropy CUDA kernel, AdamW + global L2 clip + cosine LR, atomic `AXINOBG` relic, and built-in haloscope sampler.
   - `cuda/include/fp6.cuh`: Exact **OCP MXFP6** (`E2M3` weights, `E3M2` activations/gradients, block-32 `E8M0` scales, `4 × 6-bit = 3 bytes` warp-shuffle bit-packing, RNE + unbiased stochastic rounding, `AXINO_HAS_NATIVE_FP6_TC` seam for Blackwell `sm_100+`).
-- **Rung 2 — `axino-1m` (`cuda/include/model_1m.cuh`, `cuda/src/{model_1m,train_1m}.cu`):** Full Axion-1M decoder (`2,229,888` params at `V=4096, d=128, L=6, H=4, d_ff=512, S=512`): pre-norm `RMSNorm`, **interleaved even/odd RoPE**, fused-QKV causal MHA, exact-erf **GELU** MLP, untied `embed`/`lm_head`, `misalignment_init`, `--precision fp6|bf16|fp32` (default `fp6` with physically bit-packed MXFP6 saved activations, BF16 attention matrices, BF16 Tensor Core `cublasGemmEx`, and ~5× smaller `AXINO6M` packed relics), AdamW + gradient accumulation (`1/M` single normalization) + warmup/cosine LR, and built-in haloscope sampler.
+- **Rung 2 — `axino-1m` (`cuda/include/model_1m.cuh`, `cuda/src/{model_1m,train_1m}.cu`):** Full Axion-1M decoder (`2,229,888` params at `V=4096, d=128, L=6, H=4, d_ff=512, S=512`): pre-norm `RMSNorm`, **interleaved even/odd RoPE**, fused-QKV causal MHA, exact-erf **GELU** MLP, untied `embed`/`lm_head`, `misalignment_init`, `--precision fp6|bf16|fp32` (default `fp6` with physically bit-packed MXFP6 saved activations, BF16 attention matrices, BF16 Tensor Core `cublasGemmEx`, and ~5× smaller `AXINO6M` packed relics), AdamW + gradient accumulation (`1/M` single normalization) + warmup/cosine LR, and built-in haloscope sampler. Attention runs in fused FlashAttention-style FP32 kernels (no `[B,H,S,S]` buffers, `head_dim <= 128`). Training writes resumable `output/relics/<run>/ckpt-step*.axinock` checkpoints (weights + AdamW `m`/`v` + SR RNG + step; `--checkpoint-every`, `--resume`, checkpoint on SIGINT/SIGTERM and Big Rip), skips non-finite steps, rejects token IDs `>= vocab_size`, and logs `val_loss`/`val_ppl` into `metrics.jsonl`.
 - **Dedicated 3-Target Optimized Inference Engines (Mandatory for Every Axino Model):**
   - Training always auto-exports all three target-tagged `AXINO6M` MXFP6 inference artifacts via `cuda/include/export_targets.hpp` (`targets/cuda/*-cuda.axino`, `targets/apple/*-apple.axino`, `targets/intel-cpu/*-intel-cpu.axino`):
   - **NVIDIA CUDA (`cuda/include/infer_cuda.cuh`, `cuda/infer/infer_cuda.cu`, `build/axino-infer-cuda`):** On-GPU KV cache + warp-shuffle (`__shfl_down_sync`) fused OCP MXFP6 `E2M3` register-dequantize GEMV (zero cuBLAS, ~3 MiB total VRAM for `axino-1m`).
@@ -256,7 +257,7 @@ make -C cuda run-bigram      # 50-step axino-bigram synthetic GPU smoke
 make -C cuda run-1m          # 20-step axino-1m MXFP6 synthetic GPU smoke
 make -C cuda run-cpu         # 10-step axino-1m MXFP6 local CPU smoke
 make -C cuda check-host      # run pure C++20 host tests via g++ (no nvcc required)
-make -C cuda clean           # remove cuda/build/
+make -C cuda clean           # remove output/cuda/build/
 ```
 
 ### Guardrails for `cuda/`

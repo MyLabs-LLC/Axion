@@ -21,7 +21,7 @@ CPU=${AXION_CPU:-0}
 COLLECT_RELICS=${AXION_COLLECT_RELICS:-1}
 NCCL_DEBUG_LEVEL=${AXION_NCCL_DEBUG:-WARN}
 pids=()
-RUN_LOCK_PATH=${AXION_RUN_LOCK:-$ROOT/runs/${RUN_NAME:-unnamed}/.launch.lock}
+RUN_LOCK_PATH=${AXION_RUN_LOCK:-$ROOT/output/runs/${RUN_NAME:-unnamed}/.launch.lock}
 
 if [[ ${#HOSTS[@]} -ne 3 ]]; then
   echo "AXION_HOSTS must contain exactly three hosts" >&2
@@ -96,14 +96,14 @@ fi
 if [[ "$COLLECT_RELICS" == "1" ]]; then
   run_name="$RUN_NAME"
   if [[ -z "$run_name" ]]; then
-    latest_run=$(ls -td runs/* 2>/dev/null | head -n 1 || true)
+    latest_run=$(ls -td output/runs/* 2>/dev/null | head -n 1 || true)
     run_name=$(basename "$latest_run")
   fi
   if [[ -n "$run_name" ]]; then
-    mkdir -p "relics/$run_name"
+    mkdir -p "output/relics/$run_name"
     for rank in 1 2; do
       host=${HOSTS[$rank]}
-      rsync -a "$host:$ROOT/relics/$run_name/" "relics/$run_name/"
+      rsync -a "$host:$ROOT/output/relics/$run_name/" "output/relics/$run_name/"
     done
   fi
 fi

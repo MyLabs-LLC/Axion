@@ -311,6 +311,10 @@ class CudaInferEngine {
         if (pos >= hdr_.seq_len) {
             throw std::runtime_error("position exceeded model seq_len");
         }
+        if (token_id >= hdr_.vocab_size) {
+            throw std::invalid_argument("token id " + std::to_string(token_id) + " is >= vocab_size " +
+                                        std::to_string(hdr_.vocab_size));
+        }
         const uint32_t d = hdr_.d_model;
         const uint32_t ff = hdr_.d_ff;
         const uint32_t H = hdr_.n_heads;
@@ -329,7 +333,7 @@ class CudaInferEngine {
         };
 
         embed_mxfp6_kernel<<<(d + kThreads - 1u) / kThreads, kThreads, 0, stream_>>>(
-            embed_.d_data, embed_.d_scales, d_x_, token_id % V, d);
+            embed_.d_data, embed_.d_scales, d_x_, token_id, d);
 
         const uint32_t rope_threads = H * (Dh >> 1);
         for (uint32_t l = 0; l < hdr_.n_layers; ++l) {
@@ -350,6 +354,7 @@ class CudaInferEngine {
 
         rmsnorm_1tok_kernel<<<1, kThreads, 0, stream_>>>(d_x_, d_final_norm_, d_norm_, d, 1e-6f);
         gemv(lm_head_, d_norm_, d_logits_, V, d, 0);
+        CUDA_CHECK(cudaGetLastError());  // launch-configuration errors are not reported by the sync
 
         CUDA_CHECK(cudaMemcpyAsync(
             h_logits_.data(), d_logits_, static_cast<size_t>(V) * sizeof(float), cudaMemcpyDeviceToHost, stream_));

@@ -163,7 +163,7 @@ def corpus_ready(cfg: AxionConfig) -> bool:
 
 
 def resume_checkpoint_step(hosts: list[str], root: Path, run_name: str) -> int | None:
-    relic_dir = root / "relics" / run_name
+    relic_dir = root / "output" / "relics" / run_name
     filenames: list[list[str]] = []
     filenames.append([path.name for path in relic_dir.glob("stage0-step*.pt")])
     for rank, host in enumerate(hosts[1:], start=1):
@@ -184,7 +184,7 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--config", default="configs/axion_1b_week.yaml")
     parser.add_argument("--experiment-name", default="axion-macho-training")
-    parser.add_argument("--tracking-uri", default="sqlite:///mlflow.db")
+    parser.add_argument("--tracking-uri", default="sqlite:///output/mlflow.db")
     parser.add_argument("--run-name", default=None)
     parser.add_argument("--run-kind", default="macho_training")
     parser.add_argument("--milestone", default="long_run")
@@ -212,7 +212,7 @@ def main() -> None:
     corpus_token_target = cfg.data.expected_tokens or train_token_target
     steps = args.steps or math.ceil(train_token_target / tokens_per_step)
     run_name = args.run_name or f"{args.run_kind}-{time.strftime('%Y%m%d-%H%M%S')}"
-    capture_dir = Path("experiments") / run_name
+    capture_dir = Path("output/experiments") / run_name
     capture_dir.mkdir(parents=True, exist_ok=True)
     architecture = write_architecture(capture_dir, Path(args.config), steps, train_token_target, args.run_kind)
 
@@ -319,7 +319,7 @@ def main() -> None:
                 text=True,
                 env=env,
             )
-            metrics_path = Path("runs") / run_name / "metrics.jsonl"
+            metrics_path = Path("output/runs") / run_name / "metrics.jsonl"
             offset = 0
             try:
                 while proc.poll() is None:
@@ -339,7 +339,7 @@ def main() -> None:
         if proc.returncode != 0:
             raise RuntimeError(f"training failed with exit code {proc.returncode}")
 
-        relic_dir = Path("relics") / run_name
+        relic_dir = Path("output/relics") / run_name
         merge_log = capture_dir / "merge.log"
         merge_status = run_command(
             ["uv", "run", "scripts/merge_ckpt.py", str(relic_dir), "--config", args.config],

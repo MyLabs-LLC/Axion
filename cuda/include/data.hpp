@@ -113,24 +113,30 @@ class TokenSource {
             return;
         }
 
+        const auto vocab = static_cast<uint32_t>(vocab_size_);
         size_t pos = offset % split_len;
         size_t written = 0;
         while (written < length) {
             const size_t take = std::min(length - written, split_len - pos);
             const size_t abs_pos = split_base + pos;
+            uint32_t bad = 0;
             if (dtype_ == TokenDtype::Uint16) {
                 const auto* ptr = static_cast<const uint16_t*>(mapped_) + abs_pos;
                 for (size_t i = 0; i < take; ++i) {
                     const uint32_t tok = static_cast<uint32_t>(ptr[i]);
-                    out[written + i] = tok < static_cast<uint32_t>(vocab_size_)
-                                           ? tok
-                                           : (tok % static_cast<uint32_t>(vocab_size_));
+                    out[written + i] = tok;
+                    bad |= static_cast<uint32_t>(tok >= vocab);
                 }
             } else {
                 const auto* ptr = static_cast<const uint8_t*>(mapped_) + abs_pos;
                 for (size_t i = 0; i < take; ++i) {
-                    out[written + i] = static_cast<uint32_t>(ptr[i]);
+                    const uint32_t tok = static_cast<uint32_t>(ptr[i]);
+                    out[written + i] = tok;
+                    bad |= static_cast<uint32_t>(tok >= vocab);
                 }
+            }
+            if (bad != 0u) {
+                throw_out_of_vocab(out.subspan(written, take), abs_pos);
             }
             written += take;
             pos = (pos + take) % split_len;
@@ -179,6 +185,20 @@ class TokenSource {
     }
 
   private:
+    // Token IDs >= vocab_size would index past the embedding and LM-head rows. Models keep all
+    // parameters in one flat buffer, so such reads land in other tensors instead of faulting.
+    [[noreturn]] void throw_out_of_vocab(std::span<const uint32_t> chunk, size_t abs_pos) const {
+        for (size_t i = 0; i < chunk.size(); ++i) {
+            if (chunk[i] >= static_cast<uint32_t>(vocab_size_)) {
+                throw std::runtime_error("token id " + std::to_string(chunk[i]) + " at token offset " +
+                                         std::to_string(abs_pos + i) + " of " + path_.string() +
+                                         " is >= vocab_size " + std::to_string(vocab_size_) +
+                                         " (check --vocab-size and --dtype)");
+            }
+        }
+        throw std::runtime_error("token id out of range in " + path_.string());
+    }
+
     void open_mmap(const std::filesystem::path& path) {
         fd_ = ::open(path.c_str(), O_RDONLY);
         if (fd_ < 0) {
