@@ -31,6 +31,7 @@ RUNG_BUDGETS: dict[str, dict[str, int]] = {
 }
 RUNG_ORDER = tuple(RUNG_BUDGETS)
 REGIME_ORDER = ("smoke", "chinchilla", "overtrain", "supertrain")
+ALL_REGIMES = ("chinchilla", "overtrain", "supertrain")
 DEFAULT_VAL_TOKENS = 10_000_000
 DATASET_PREFIX = "sample/100BT/"
 SEED_CORPUS = Path("data/fineweb_edu_100M.bin")
@@ -54,7 +55,7 @@ def selected_rungs(rung: str) -> list[str]:
 
 def selected_regimes(regime: str) -> list[str]:
     if regime == "all":
-        return list(REGIME_ORDER)
+        return list(ALL_REGIMES)
     if regime not in REGIME_ORDER:
         raise ValueError(f"unknown regime: {regime}")
     return [regime]

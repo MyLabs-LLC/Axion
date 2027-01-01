@@ -33,6 +33,7 @@ usage() {
 Usage: $0 [options]
   --rung RUNG         1m | 2m | 4m | 8m | 16m | 32m | 64m | 128m | all (default: 1m)
   --regime MODE       smoke (2x tok/param) | chinchilla (20x) | overtrain (50x) | supertrain (100x) | all (default: chinchilla)
+                      all runs chinchilla, overtrain, and supertrain; smoke stays a separate explicit regime
   --sweep-depth       Test 3 depth/width shapes (shallow, balanced, deep) at each rung
   --data PATH         FineWeb-Edu memmap (.bin). Default: per-rung corpus under data/rungs/<regime>/
   --dtype TYPE        uint16 or uint8 (default: uint16)
@@ -76,7 +77,7 @@ case "${REGIME}" in
 esac
 
 if [[ "${REGIME}" == "all" ]]; then
-    REGIMES=(smoke chinchilla overtrain supertrain)
+    REGIMES=(chinchilla overtrain supertrain)
 else
     REGIMES=("${REGIME}")
 fi

@@ -34,6 +34,7 @@ Usage: $0 [options]
   --session NAME      tmux session name (default: axino-ladder)
   --rung RUNG         1m|2m|4m|8m|16m|32m|64m|128m|all (default: all)
   --regime MODE       smoke (2x) | chinchilla (20x) | overtrain (50x) | supertrain (100x) | all (default: chinchilla)
+                      all runs chinchilla, overtrain, and supertrain; smoke stays a separate explicit regime
   --sweep-depth       Also sweep shallow/balanced/deep layer configs at each rung
   --train-tokens N    Override FineWeb-Edu train token count
   --val-tokens N      Held-out tail validation tokens (default: 10000000)

@@ -37,7 +37,7 @@ All shapes keep `d_model` and `d_ff` multiples of `32` (for OCP MXFP6 block-32 a
 - **Chinchilla Optimal (`20 × N` tokens):** Fastest compute-optimal scaling regression to map the loss curve across all 8 rungs.
 - **CPU Inference-Optimal Overtrain (`50 × N` tokens):** Small CPU models are deployed billions of times after training; overtraining `2.5×` past Chinchilla dramatically improves small-model quality at **zero extra CPU inference latency**.
 - **Supertrain (`100 × N` tokens):** `5×` Chinchilla token budget for the strongest small-model quality at the same CPU inference cost.
-- **`--regime all`:** Runs smoke, then chinchilla, then overtrain, then supertrain.
+- **`--regime all`:** Runs chinchilla, then overtrain, then supertrain. Smoke stays a separate explicit regime.
 
 | Rung | Exact Params | Shape (`d / L / H / d_ff`) | `MXFP6` Size | Batch (`mb×nm×S` = tok/step) | Peak LR → Min LR | Smoke `2×` Tokens (Steps) | Chinchilla `20×` Tokens (Steps) | Overtrain `50×` Tokens (Steps) | Supertrain `100×` Tokens (Steps) |
 |---|---:|---|---:|---|---|---:|---:|---:|---:|
@@ -71,7 +71,7 @@ Prepares the 4K tokenizer + FineWeb-Edu corpus (with automatic `--resume` if int
 # Or run the scaling script directly; it prepares the per-rung corpora if needed:
 ./cuda/scripts/run_scaling_ladder.sh --rung all --regime chinchilla
 
-# Smoke (2x), Supertrain (100x), or every regime in order:
+# Smoke (2x), Supertrain (100x), or chinchilla + overtrain + supertrain:
 ./cuda/scripts/run_scaling_ladder.sh --rung all --regime smoke
 ./cuda/scripts/run_scaling_ladder.sh --rung 16m --regime supertrain
 ./cuda/scripts/run_scaling_ladder.sh --rung all --regime all --sweep-depth
