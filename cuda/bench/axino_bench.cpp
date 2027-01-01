@@ -1,13 +1,13 @@
-// Axino Standard Candles Benchmark Suite (Pure C++20, AVX2+FMA3 + OpenMP)
-// Benchmarks any AXINO6M relic (*-intel-cpu.axino or final-mxfp6.bin) on:
-//   1. Held-out FineWeb-Edu validation CE / Perplexity (exact KV-cached CPU engine)
-//   2. Fixed 32-item Standard Candles minimal-pair accuracy & log-prob margin
-//   3. Intel x86-64 Linux CPU decode speed (tok/s), prefill speed (tok/s), TTFT (ms)
-//   4. Packed MXFP6 relic size (MiB) & total CPU RAM footprint (MiB)
-//   5. Composite CPU Pareto score for tuning layer depth & training data across 1M -> 128M.
+// Axino three-exam quality benchmark (Pure C++20, AVX2+FMA3 + OpenMP)
+// Scores any AXINO6M relic (*-intel-cpu.axino or final-mxfp6.bin) on:
+//   Exam 1. Held-out FineWeb-Edu CE / perplexity / bits-per-byte
+//   Exam 2. Fixed 64-item harder minimal-pair quality probes
+//   Exam 3. Deterministic generation: distinct-1/2, repetition, mean logprob
+// Plus Intel CPU decode/prefill speed, relic size, RAM, and composite scores.
 
 #include "data.hpp"
 #include "infer_intel_cpu.hpp"
+#include "quality_probes.hpp"
 #include "standard_candles.hpp"
 #include "tokenizer_vocab.hpp"
 
@@ -26,6 +26,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <vector>
 
 #ifdef _OPENMP
@@ -44,8 +45,9 @@ struct BenchConfig {
     std::string out_jsonl = "output/cuda/reports/scaling_ladder.jsonl";
     std::string show_table_path;
     uint64_t trained_tokens = 0;
-    int val_seqs = 8;
-    int eval_seq_len = 128;
+    int val_seqs = 64;
+    int eval_seq_len = 512;
+    int gen_tokens = 64;
     int prefill_len = 64;
     int decode_tokens = 128;
     int threads = 0;
@@ -71,6 +73,24 @@ struct BenchResult {
     bool has_val = false;
     double val_ce = 0.0;
     double val_ppl = 0.0;
+    double val_bpb = 0.0;
+    size_t val_tokens_scored = 0;
+    size_t val_bytes_scored = 0;
+    bool has_probes = false;
+    int probe_correct = 0;
+    int probe_total = 0;
+    double probe_acc = 0.0;
+    double probe_margin = 0.0;
+    double probe_science_acc = 0.0;
+    double probe_reasoning_acc = 0.0;
+    double probe_grammar_acc = 0.0;
+    double probe_math_acc = 0.0;
+    bool has_gen = false;
+    double gen_distinct1 = 0.0;
+    double gen_distinct2 = 0.0;
+    double gen_repeat_pct = 0.0;
+    double gen_mean_logprob = 0.0;
+    double quality_score = 0.0;
     bool has_candles = false;
     int candle_correct = 0;
     int candle_total = 0;
@@ -121,6 +141,129 @@ double score_continuation(axino::IntelCpuInferEngine& eng,
     return scored > 0 ? (sum_lp / static_cast<double>(scored)) : -100.0;
 }
 
+double bits_per_byte(double nll_nats, size_t bytes) {
+    if (bytes == 0) return 0.0;
+    return (nll_nats / std::log(2.0)) / static_cast<double>(bytes);
+}
+
+struct ProbeSuiteScore {
+    int correct = 0;
+    int total = 0;
+    double margin = 0.0;
+    double science_acc = 0.0;
+    double reasoning_acc = 0.0;
+    double grammar_acc = 0.0;
+    double math_acc = 0.0;
+};
+
+ProbeSuiteScore score_quality_probes(axino::IntelCpuInferEngine& eng, const axino::VocabTokenizer& tok) {
+    ProbeSuiteScore out{};
+    out.total = static_cast<int>(axino::kQualityProbes.size());
+    int cat_correct[4] = {0, 0, 0, 0};
+    int cat_total[4] = {0, 0, 0, 0};
+    auto cat_index = [](std::string_view cat) -> int {
+        if (cat == "science") return 0;
+        if (cat == "reasoning") return 1;
+        if (cat == "grammar") return 2;
+        return 3;
+    };
+    double margin_sum = 0.0;
+    for (const auto& item : axino::kQualityProbes) {
+        const auto p_toks = tok.encode(item.prompt, /*prepend_space_marker=*/true);
+        const auto g_toks = tok.encode(item.good, /*prepend_space_marker=*/false);
+        const auto b_toks = tok.encode(item.bad, /*prepend_space_marker=*/false);
+        const double lp_good = score_continuation(eng, p_toks, g_toks);
+        const double lp_bad = score_continuation(eng, p_toks, b_toks);
+        const int ci = cat_index(item.category);
+        ++cat_total[ci];
+        if (lp_good > lp_bad) {
+            ++out.correct;
+            ++cat_correct[ci];
+        }
+        margin_sum += (lp_good - lp_bad);
+    }
+    out.margin = out.total > 0 ? margin_sum / static_cast<double>(out.total) : 0.0;
+    auto acc = [](int c, int t) { return t > 0 ? static_cast<double>(c) / static_cast<double>(t) : 0.0; };
+    out.science_acc = acc(cat_correct[0], cat_total[0]);
+    out.reasoning_acc = acc(cat_correct[1], cat_total[1]);
+    out.grammar_acc = acc(cat_correct[2], cat_total[2]);
+    out.math_acc = acc(cat_correct[3], cat_total[3]);
+    return out;
+}
+
+struct GenerationScore {
+    double distinct1 = 0.0;
+    double distinct2 = 0.0;
+    double repeat_pct = 0.0;
+    double mean_logprob = 0.0;
+};
+
+GenerationScore score_generation(axino::IntelCpuInferEngine& eng,
+                                 const axino::VocabTokenizer& tok,
+                                 int gen_tokens) {
+    GenerationScore out{};
+    std::unordered_set<uint32_t> unigrams;
+    std::unordered_set<uint64_t> bigrams;
+    size_t gen_count = 0;
+    size_t repeat_count = 0;
+    double logprob_sum = 0.0;
+    size_t logprob_n = 0;
+    const uint32_t max_pos = eng.header().seq_len;
+    const uint32_t vocab = eng.header().vocab_size;
+
+    for (std::string_view prompt : axino::kGenerationPrompts) {
+        auto ids = tok.encode(prompt, /*prepend_space_marker=*/true);
+        if (ids.empty()) ids.push_back(1u);
+        uint32_t pos = 0;
+        const std::vector<float>* logits = nullptr;
+        for (uint32_t tok_id : ids) {
+            if (pos >= max_pos) break;
+            logits = &eng.forward_token(tok_id % vocab, pos++);
+        }
+        uint32_t prev = ids.back();
+        for (int i = 0; i < gen_tokens && logits != nullptr && pos < max_pos; ++i) {
+            const uint32_t next = static_cast<uint32_t>(
+                std::distance(logits->begin(), std::max_element(logits->begin(), logits->end())));
+            logprob_sum += log_prob_of_target(*logits, next % vocab);
+            ++logprob_n;
+            unigrams.insert(next);
+            bigrams.insert((static_cast<uint64_t>(prev) << 32) | static_cast<uint64_t>(next));
+            if (next == prev) ++repeat_count;
+            ++gen_count;
+            prev = next;
+            if (i + 1 < gen_tokens && pos < max_pos) {
+                logits = &eng.forward_token(next, pos++);
+            }
+        }
+    }
+    out.distinct1 = gen_count > 0 ? static_cast<double>(unigrams.size()) / static_cast<double>(gen_count) : 0.0;
+    out.distinct2 = gen_count > 0 ? static_cast<double>(bigrams.size()) / static_cast<double>(gen_count) : 0.0;
+    out.repeat_pct = gen_count > 0 ? 100.0 * static_cast<double>(repeat_count) / static_cast<double>(gen_count) : 0.0;
+    out.mean_logprob = logprob_n > 0 ? logprob_sum / static_cast<double>(logprob_n) : 0.0;
+    return out;
+}
+
+double exam_quality_score(const BenchResult& res) {
+    double sum = 0.0;
+    int n = 0;
+    if (res.has_val) {
+        const double bpb = res.val_bpb > 0.0 ? res.val_bpb : (res.val_ce / std::log(2.0));
+        sum += 100.0 / (1.0 + bpb);
+        ++n;
+    }
+    if (res.has_probes) {
+        sum += res.probe_acc * 100.0;
+        ++n;
+    }
+    if (res.has_gen) {
+        const double diversity = std::clamp(res.gen_distinct2, 0.0, 1.0);
+        const double repeat = std::clamp(res.gen_repeat_pct / 100.0, 0.0, 1.0);
+        sum += 100.0 * diversity * (1.0 - repeat);
+        ++n;
+    }
+    return n > 0 ? sum / static_cast<double>(n) : 0.0;
+}
+
 uint64_t exact_param_count(const axino::Axino6MHeader& h) {
     const uint64_t v = h.vocab_size;
     const uint64_t d = h.d_model;
@@ -153,25 +296,24 @@ void print_table_from_jsonl(const std::filesystem::path& path) {
     };
 
     std::printf(
-        "| Label | Params | Shape (d/L/H) | Train Tok | MXFP6 MiB | Val CE | Val PPL | Candles | CPU tok/s | TTFT ms | Score |\n"
-        "|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|\n");
+        "| Label | Params | Shape (d/L/H) | Train Tok | Val CE | Val BPB | Probes | Gen D2 | CPU tok/s | Quality |\n"
+        "|---|---:|---|---:|---:|---:|---:|---:|---:|---:|\n");
     std::string line;
     while (std::getline(in, line)) {
         if (line.empty() || line[0] != '{') continue;
-        std::printf("| %s | %s | %s/%s/%s | %s | %s | %s | %s | %s%% | %s | %s | %s |\n",
+        std::printf("| %s | %s | %s/%s/%s | %s | %s | %s | %s | %s | %s | %s |\n",
                     extract_str(line, "label").c_str(),
                     extract_num(line, "params").c_str(),
                     extract_num(line, "d_model").c_str(),
                     extract_num(line, "n_layers").c_str(),
                     extract_num(line, "n_heads").c_str(),
                     extract_num(line, "trained_tokens").c_str(),
-                    extract_num(line, "relic_mb").c_str(),
                     extract_num(line, "val_ce").c_str(),
-                    extract_num(line, "val_ppl").c_str(),
-                    extract_num(line, "candle_acc_pct").c_str(),
+                    extract_num(line, "val_bpb").c_str(),
+                    extract_num(line, "probe_acc_pct").c_str(),
+                    extract_num(line, "gen_distinct2").c_str(),
                     extract_num(line, "cpu_decode_tok_s").c_str(),
-                    extract_num(line, "ttft_ms").c_str(),
-                    extract_num(line, "cpu_pareto_score").c_str());
+                    extract_num(line, "quality_score").c_str());
     }
 }
 
@@ -193,8 +335,9 @@ BenchConfig parse_args(int argc, char** argv) {
                 "  --val-tokens N        Held-out validation tail token count\n"
                 "  --vocab PATH          SentencePiece .vocab file for Standard Candles scoring\n"
                 "  --trained-tokens N    Total training tokens consumed (logged in report)\n"
-                "  --val-seqs N          Number of held-out validation sequences (default: 8)\n"
-                "  --eval-seq-len N      Validation sequence length (default: 128)\n"
+                "  --val-seqs N          Number of held-out validation sequences (default: 64)\n"
+                "  --eval-seq-len N      Validation sequence length (default: 512)\n"
+                "  --gen-tokens N        Greedy tokens generated per fixed prompt (default: 64)\n"
                 "  --prefill-len N       Prefill prompt length for TTFT benchmark (default: 64)\n"
                 "  --decode-tokens N     KV-cached decode tokens for CPU tok/s (default: 128)\n"
                 "  --threads N           OpenMP threads (default: all cores)\n"
@@ -220,6 +363,8 @@ BenchConfig parse_args(int argc, char** argv) {
             cfg.val_seqs = std::stoi(need(i, a));
         } else if (a == "--eval-seq-len") {
             cfg.eval_seq_len = std::stoi(need(i, a));
+        } else if (a == "--gen-tokens") {
+            cfg.gen_tokens = std::stoi(need(i, a));
         } else if (a == "--prefill-len") {
             cfg.prefill_len = std::stoi(need(i, a));
         } else if (a == "--decode-tokens") {
@@ -276,7 +421,11 @@ int main(int argc, char** argv) {
         res.relic_mb = static_cast<double>(std::filesystem::file_size(cfg.relic_path)) / (1024.0 * 1024.0);
         res.cpu_ram_mb = static_cast<double>(engine.total_ram_bytes()) / (1024.0 * 1024.0);
 
-        // 1. Held-out FineWeb-Edu validation CE / Perplexity (if --data provided)
+        const bool have_tokenizer = !cfg.vocab_path.empty() || h.vocab_size == 256u;
+        axino::VocabTokenizer tok = cfg.vocab_path.empty() ? axino::VocabTokenizer(256)
+                                                          : axino::VocabTokenizer(cfg.vocab_path);
+
+        // Exam 1. Held-out FineWeb-Edu validation CE / PPL / bits-per-byte
         if (!cfg.data_path.empty()) {
             axino::TokenSource corpus(cfg.data_path,
                                       static_cast<int>(h.vocab_size),
@@ -290,6 +439,7 @@ int main(int argc, char** argv) {
 
             double nll_sum = 0.0;
             size_t total_scored = 0;
+            size_t total_bytes = 0;
             for (int s = 0; s < cfg.val_seqs; ++s) {
                 corpus.batch_for_step(s, 0, 1, 1, seq_len, cfg.seed, use_val, x, y);
                 for (int pos = 0; pos < seq_len; ++pos) {
@@ -297,16 +447,21 @@ int main(int argc, char** argv) {
                     nll_sum += -log_prob_of_target(logits, y[static_cast<size_t>(pos)] % h.vocab_size);
                     ++total_scored;
                 }
+                if (have_tokenizer) {
+                    total_bytes += tok.decode(y).size();
+                }
             }
             res.has_val = true;
+            res.val_tokens_scored = total_scored;
+            res.val_bytes_scored = total_bytes;
             res.val_ce = nll_sum / static_cast<double>(std::max<size_t>(1, total_scored));
             res.val_ppl = std::exp(std::min(20.0, res.val_ce));
+            res.val_bpb = have_tokenizer ? bits_per_byte(nll_sum, total_bytes)
+                                         : (res.val_ce / std::log(2.0));
         }
 
-        // 2. Fixed 32-item Standard Candles minimal-pair suite
-        if (!cfg.vocab_path.empty() || h.vocab_size == 256u) {
-            axino::VocabTokenizer tok =
-                cfg.vocab_path.empty() ? axino::VocabTokenizer(256) : axino::VocabTokenizer(cfg.vocab_path);
+        if (have_tokenizer) {
+            // Legacy 32-item Standard Candles, kept for continuity with earlier reports.
             int correct = 0;
             double margin_sum = 0.0;
             for (const auto& item : axino::kStandardCandles) {
@@ -325,6 +480,26 @@ int main(int argc, char** argv) {
             res.candle_total = static_cast<int>(axino::kStandardCandles.size());
             res.candle_acc = static_cast<double>(correct) / static_cast<double>(res.candle_total);
             res.candle_margin = margin_sum / static_cast<double>(res.candle_total);
+
+            // Exam 2. Harder 64-item quality probes.
+            const ProbeSuiteScore probes = score_quality_probes(engine, tok);
+            res.has_probes = true;
+            res.probe_correct = probes.correct;
+            res.probe_total = probes.total;
+            res.probe_acc = static_cast<double>(probes.correct) / static_cast<double>(std::max(1, probes.total));
+            res.probe_margin = probes.margin;
+            res.probe_science_acc = probes.science_acc;
+            res.probe_reasoning_acc = probes.reasoning_acc;
+            res.probe_grammar_acc = probes.grammar_acc;
+            res.probe_math_acc = probes.math_acc;
+
+            // Exam 3. Deterministic greedy generation on fixed prompts.
+            const GenerationScore gen = score_generation(engine, tok, cfg.gen_tokens);
+            res.has_gen = true;
+            res.gen_distinct1 = gen.distinct1;
+            res.gen_distinct2 = gen.distinct2;
+            res.gen_repeat_pct = gen.repeat_pct;
+            res.gen_mean_logprob = gen.mean_logprob;
         }
 
         // 3. Intel CPU Prefill (TTFT) & KV-Cached Decode Speed Benchmark
@@ -362,10 +537,11 @@ int main(int argc, char** argv) {
                                         ? (100.0 / std::max(1.0, res.val_ppl))
                                         : (res.has_candles ? (res.candle_acc * 10.0) : 1.0);
         res.cpu_pareto_score = quality_term * std::sqrt(std::max(1.0, res.decode_tok_s));
+        res.quality_score = exam_quality_score(res);
 
         // Print summary
         std::printf(
-            "=== Axino Standard Candles Benchmark [%s] ===\n"
+            "=== Axino Three-Exam Quality Benchmark [%s] ===\n"
             "  Engine : Intel Linux CPU (%s, %d threads) | Relic: %s\n"
             "  Model  : params=%ju (V=%u d=%u L=%u H=%u ff=%u S=%u) | step=%ju | train_tok=%ju\n"
             "  Memory : MXFP6 relic=%.2f MiB | total CPU RAM=%.2f MiB\n",
@@ -385,7 +561,30 @@ int main(int argc, char** argv) {
             res.relic_mb,
             res.cpu_ram_mb);
         if (res.has_val) {
-            std::printf("  Quality: FineWeb-Edu val_ce=%.4f | val_ppl=%.2f\n", res.val_ce, res.val_ppl);
+            std::printf("  Exam 1 : FineWeb-Edu val_ce=%.4f | val_ppl=%.2f | val_bpb=%.4f | tokens=%zu | bytes=%zu\n",
+                        res.val_ce,
+                        res.val_ppl,
+                        res.val_bpb,
+                        res.val_tokens_scored,
+                        res.val_bytes_scored);
+        }
+        if (res.has_probes) {
+            std::printf("  Exam 2 : probes %d/%d (%.1f%%) | margin=%+.4f nats | sci=%.1f%% rea=%.1f%% gram=%.1f%% math=%.1f%%\n",
+                        res.probe_correct,
+                        res.probe_total,
+                        res.probe_acc * 100.0,
+                        res.probe_margin,
+                        res.probe_science_acc * 100.0,
+                        res.probe_reasoning_acc * 100.0,
+                        res.probe_grammar_acc * 100.0,
+                        res.probe_math_acc * 100.0);
+        }
+        if (res.has_gen) {
+            std::printf("  Exam 3 : gen distinct1=%.3f distinct2=%.3f repeat=%.1f%% mean_logprob=%.4f\n",
+                        res.gen_distinct1,
+                        res.gen_distinct2,
+                        res.gen_repeat_pct,
+                        res.gen_mean_logprob);
         }
         if (res.has_candles) {
             std::printf("  Candles: %d/%d (%.1f%%) | mean_margin=%+.4f nats\n",
@@ -396,12 +595,13 @@ int main(int argc, char** argv) {
         }
         std::printf(
             "  Speed  : CPU decode=%.1f tok/s (%.3f ms/tok) | prefill=%.1f tok/s | TTFT(%u)=%.2f ms\n"
-            "  Score  : cpu_pareto_score=%.2f\n",
+            "  Score  : quality_score=%.2f | cpu_pareto_score=%.2f\n",
             res.decode_tok_s,
             res.decode_ms_per_tok,
             res.prefill_tok_s,
             prefill_n,
             res.ttft_ms,
+            res.quality_score,
             res.cpu_pareto_score);
 
         // Append JSONL record
@@ -430,6 +630,20 @@ int main(int argc, char** argv) {
                 << "\"cpu_ram_mb\": " << res.cpu_ram_mb << ", "
                 << "\"val_ce\": " << std::setprecision(4) << (res.has_val ? res.val_ce : 0.0) << ", "
                 << "\"val_ppl\": " << std::setprecision(2) << (res.has_val ? res.val_ppl : 0.0) << ", "
+                << "\"val_bpb\": " << std::setprecision(4) << (res.has_val ? res.val_bpb : 0.0) << ", "
+                << "\"val_tokens_scored\": " << res.val_tokens_scored << ", "
+                << "\"val_bytes_scored\": " << res.val_bytes_scored << ", "
+                << "\"probe_acc_pct\": " << std::setprecision(1) << (res.has_probes ? res.probe_acc * 100.0 : 0.0) << ", "
+                << "\"probe_margin\": " << std::setprecision(4) << (res.has_probes ? res.probe_margin : 0.0) << ", "
+                << "\"probe_science_acc_pct\": " << std::setprecision(1) << (res.has_probes ? res.probe_science_acc * 100.0 : 0.0) << ", "
+                << "\"probe_reasoning_acc_pct\": " << (res.has_probes ? res.probe_reasoning_acc * 100.0 : 0.0) << ", "
+                << "\"probe_grammar_acc_pct\": " << (res.has_probes ? res.probe_grammar_acc * 100.0 : 0.0) << ", "
+                << "\"probe_math_acc_pct\": " << (res.has_probes ? res.probe_math_acc * 100.0 : 0.0) << ", "
+                << "\"gen_distinct1\": " << std::setprecision(3) << (res.has_gen ? res.gen_distinct1 : 0.0) << ", "
+                << "\"gen_distinct2\": " << (res.has_gen ? res.gen_distinct2 : 0.0) << ", "
+                << "\"gen_repeat_pct\": " << std::setprecision(1) << (res.has_gen ? res.gen_repeat_pct : 0.0) << ", "
+                << "\"gen_mean_logprob\": " << std::setprecision(4) << (res.has_gen ? res.gen_mean_logprob : 0.0) << ", "
+                << "\"quality_score\": " << std::setprecision(2) << res.quality_score << ", "
                 << "\"candle_acc_pct\": " << std::setprecision(1) << (res.has_candles ? res.candle_acc * 100.0 : 0.0) << ", "
                 << "\"candle_margin\": " << std::setprecision(4) << (res.has_candles ? res.candle_margin : 0.0) << ", "
                 << "\"cpu_decode_tok_s\": " << std::setprecision(1) << res.decode_tok_s << ", "

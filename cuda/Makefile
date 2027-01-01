@@ -95,13 +95,13 @@ $(INFER_INTEL_BIN): infer/infer_intel_cpu.cpp include/infer_intel_cpu.hpp includ
 $(INFER_APPLE_BIN): metal/axino_metal.mm metal/axino.metal include/export_targets.hpp include/fp6.cuh | check-darwin $(BUILD_DIR)
 	clang++ $(METAL_FLAGS) metal/axino_metal.mm -o $@
 
-$(BENCH_BIN): bench/axino_bench.cpp include/infer_intel_cpu.hpp include/standard_candles.hpp include/tokenizer_vocab.hpp include/data.hpp include/export_targets.hpp include/fp6.cuh | $(BUILD_DIR)
+$(BENCH_BIN): bench/axino_bench.cpp include/infer_intel_cpu.hpp include/standard_candles.hpp include/quality_probes.hpp include/tokenizer_vocab.hpp include/data.hpp include/export_targets.hpp include/fp6.cuh | $(BUILD_DIR)
 	$(CXX) $(INTEL_CPU_FLAGS) bench/axino_bench.cpp -o $@
 
 $(TEST_HOST_BIN): tests/test_host.cpp include/config.hpp include/data.hpp include/metrics.hpp include/relic.hpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) tests/test_host.cpp -o $@
 
-$(TEST_BENCH_BIN): tests/test_bench.cpp include/standard_candles.hpp include/tokenizer_vocab.hpp | $(BUILD_DIR)
+$(TEST_BENCH_BIN): tests/test_bench.cpp include/standard_candles.hpp include/quality_probes.hpp include/tokenizer_vocab.hpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) tests/test_bench.cpp -o $@
 
 $(TEST_CPU_BIN): tests/test_cpu.cpp src/cpu_models.cpp include/cpu_models.hpp include/fp6.cuh include/relic.hpp | $(BUILD_DIR)

@@ -70,6 +70,46 @@ class VocabTokenizer {
     [[nodiscard]] bool is_byte_mode() const { return byte_mode_; }
     [[nodiscard]] int vocab_size() const { return vocab_size_; }
 
+    [[nodiscard]] std::string decode(const std::vector<uint32_t>& ids) const {
+        std::string out;
+        if (byte_mode_) {
+            out.reserve(ids.size());
+            for (uint32_t id : ids) {
+                out.push_back(static_cast<char>(id & 0xFFu));
+            }
+            return out;
+        }
+        static constexpr std::string_view kSpSpace = "\xE2\x96\x81";
+        for (uint32_t id : ids) {
+            if (id >= id_to_piece_.size()) {
+                continue;
+            }
+            const std::string& piece = id_to_piece_[id];
+            if (piece == "</s>" || piece == "<unk>" || piece == "<pad>") {
+                continue;
+            }
+            if (piece.size() == 6 && piece[0] == '<' && piece[1] == '0' && piece[2] == 'x' &&
+                piece[5] == '>') {
+                unsigned int byte_val = 0;
+                if (std::sscanf(piece.c_str(), "<0x%2X>", &byte_val) == 1 && byte_val < 256u) {
+                    out.push_back(static_cast<char>(byte_val));
+                }
+                continue;
+            }
+            size_t pos = 0;
+            while (pos < piece.size()) {
+                if (piece.compare(pos, kSpSpace.size(), kSpSpace) == 0) {
+                    out.push_back(' ');
+                    pos += kSpSpace.size();
+                } else {
+                    out.push_back(piece[pos]);
+                    ++pos;
+                }
+            }
+        }
+        return out;
+    }
+
     [[nodiscard]] std::vector<uint32_t> encode(std::string_view text,
                                                bool prepend_space_marker = true) const {
         std::vector<uint32_t> out;

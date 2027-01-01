@@ -3,7 +3,7 @@ set -euo pipefail
 
 # Axino 1M -> 128M Scaling Regression & Layer-Depth Sweep Runner (release/0.0.2)
 # Trains each rung on CUDA in OCP MXFP6, auto-exports all 3 inference targets
-# (CUDA, Apple Silicon Metal, Intel Linux CPU), benchmarks on Axino Standard Candles,
+# (CUDA, Apple Silicon Metal, Intel Linux CPU), scores the three-exam quality suite,
 # and prints the live Pareto scaling table.
 #
 # Safe to rerun after a crash or Ctrl-C: training passes --resume (continues from the newest
@@ -26,7 +26,8 @@ DRY_RUN=0
 ALLOW_SYNTHETIC=0
 UV_BIN="${AXION_UV:-$(command -v uv 2>/dev/null || echo "${HOME}/.local/bin/uv")}"
 VAL_SEQS="64"
-EVAL_SEQ_LEN="256"
+EVAL_SEQ_LEN="512"
+GEN_TOKENS="64"
 
 usage() {
     cat <<EOF
@@ -38,7 +39,7 @@ Usage: $0 [options]
   --data PATH         FineWeb-Edu memmap (.bin). Default: per-rung corpus under data/rungs/<regime>/
   --dtype TYPE        uint16 or uint8 (default: uint16)
   --val-tokens N      Held-out validation tail token count (default: 10000000)
-  --vocab PATH        SentencePiece .vocab file for 32-item Standard Candles scoring
+  --vocab PATH        SentencePiece .vocab file for the three-exam quality suite
                       (default: data/tokenizer/axion4k.vocab)
   --allow-synthetic   Allow synthetic corpus when the FineWeb-Edu memmap is missing
   --out-jsonl PATH    Benchmark JSONL report path (default: output/cuda/reports/scaling_ladder.jsonl)
@@ -244,6 +245,7 @@ for REGIME in "${REGIMES[@]}"; do
                 --trained-tokens "${trained_tokens}"
                 --val-seqs "${VAL_SEQS}"
                 --eval-seq-len "${EVAL_SEQ_LEN}"
+                --gen-tokens "${GEN_TOKENS}"
                 --out-jsonl "${OUT_JSONL}"
             )
             if [[ -n "${rung_data}" ]]; then
@@ -271,7 +273,7 @@ for REGIME in "${REGIMES[@]}"; do
                 if [[ -f "${OUT_JSONL}" ]]; then
                     quality_row="$(grep -F "\"label\": \"${run_name}\"" "${OUT_JSONL}" | tail -n 1 || true)"
                 fi
-                if [[ -n "${quality_row}" && "${quality_row}" != *'"val_ce": 0.0000'* ]]; then
+                if [[ -n "${quality_row}" && "${quality_row}" != *'"val_ce": 0.0000'* && "${quality_row}" == *'"probe_acc_pct"'* && "${quality_row}" == *'"val_bpb"'* && "${quality_row}" == *'"gen_distinct2"'* ]]; then
                     echo "    quality benchmark row already in ${OUT_JSONL}; skipping benchmark"
                 else
                     if [[ -n "${quality_row}" ]]; then

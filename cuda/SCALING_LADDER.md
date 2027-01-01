@@ -6,7 +6,7 @@
 
 ## 1. Prepare FineWeb-Edu Data (Per-Rung Train Prefix + Shared Held-Out Tail)
 
-Using one consistent `4,096`-token SentencePiece vocabulary (`data/tokenizer/axion4k.{model,vocab}`) across all 8 rungs guarantees that **FineWeb-Edu validation cross-entropy (`val_ce`)**, **perplexity (`val_ppl`)**, and **Standard Candles** scores are **100% apples-to-apples comparable** from `1M` to `128M`.
+Using one consistent `4,096`-token SentencePiece vocabulary (`data/tokenizer/axion4k.{model,vocab}`) across all 8 rungs guarantees that **FineWeb-Edu validation cross-entropy (`val_ce`)**, **perplexity (`val_ppl`)**, **bits-per-byte (`val_bpb`)**, and the **three-exam quality suite** are **100% apples-to-apples comparable** from `1M` to `128M`.
 
 Each rung gets its own corpus:
 
@@ -172,11 +172,20 @@ At a fixed parameter budget, **shallow/wide** models have fewer sequential layer
 
 ---
 
-## 5. What `axino-bench` Measures ("Standard Candles")
+## 5. What `axino-bench` Measures (Three Exams)
 
-Every model is scored on the exact deployed **Intel x86-64 Linux AVX2+FMA3 MXFP6 KV-cached** runtime (`IntelCpuInferEngine`):
-1. **FineWeb-Edu Held-Out Validation CE & Perplexity (`val_ce`, `val_ppl`):** Deterministic teacher-forced evaluation on the held-out validation tail.
-2. **32 Fixed Standard Candles (`candle_acc_pct`, `candle_margin`):** Zero-shot minimal-pair log-likelihood accuracy & margin across 4 categories: Science (8), Reasoning/Common Sense (8), Grammar/Coherence (8), and Math/Code (8). Random baseline = `50.0%` (`0.00` nats margin).
-3. **CPU Inference Speed (`cpu_decode_tok_s`, `cpu_prefill_tok_s`, `ttft_ms`):** Real KV-cached decode speed and 64-token time-to-first-token on CPU.
-4. **Memory Footprint (`relic_mb`, `cpu_ram_mb`):** Exact MXFP6 binary size and total runtime CPU RAM.
-5. **Composite CPU Pareto Score:** $\text{cpu\_pareto\_score} = \frac{100}{\text{val\_ppl}} \times \sqrt{\text{cpu\_decode\_tok\_s}}$ — rewards lower perplexity while penalizing slow CPU architectures.
+Every model is scored on the exact deployed **Intel x86-64 Linux AVX2+FMA3 MXFP6 KV-cached** runtime (`IntelCpuInferEngine`). Each run takes the same three exams:
+
+1. **Exam 1 — Held-out FineWeb-Edu (`val_ce`, `val_ppl`, `val_bpb`):** Deterministic teacher-forced evaluation on the shared 10M-token validation tail. Default slice is `64` sequences of length `512`. Bits-per-byte uses the decoded UTF-8 length of the scored tokens, so scores stay comparable even if tokenization differs.
+2. **Exam 2 — 64 harder quality probes (`probe_acc_pct`, `probe_margin`, per-category accuracies):** Zero-shot minimal-pair log-likelihood on closer distractors than the original candles, 16 items each in science, reasoning, grammar, and math/code. Random baseline = `50.0%`.
+3. **Exam 3 — Generation quality (`gen_distinct1`, `gen_distinct2`, `gen_repeat_pct`, `gen_mean_logprob`):** Greedy decode of `64` tokens from 8 fixed prompts. Distinct-n measures diversity; repeat percent catches stuck loops.
+
+The original **32 Standard Candles** (`candle_acc_pct`, `candle_margin`) are still logged for continuity. Speed and memory are unchanged: `cpu_decode_tok_s`, `cpu_prefill_tok_s`, `ttft_ms`, `relic_mb`, `cpu_ram_mb`.
+
+**Quality score** averages the three exams on a 0–100 scale:
+
+- Exam 1: `100 / (1 + val_bpb)`
+- Exam 2: probe accuracy percent
+- Exam 3: `100 * distinct2 * (1 - repeat_fraction)`
+
+**Composite CPU Pareto Score:** $\text{cpu\_pareto\_score} = \frac{100}{\text{val\_ppl}} \times \sqrt{\text{cpu\_decode\_tok\_s}}$ — rewards lower perplexity while penalizing slow CPU architectures.

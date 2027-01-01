@@ -13,7 +13,7 @@
 | **Apple GPU Inference** | `output/cuda/build/axino-infer-apple` | `*-apple.axino` (`AXINO6M`) | Dedicated Apple Silicon Metal runtime (`metal/axino.metal` + `metal/axino_metal.mm`): `simd_sum` 4-row-per-threadgroup fused MXFP6 `E2M3` GEMV + unified-memory KV cache |
 | **Intel Linux CPU Inference** | `output/cuda/build/axino-infer-intel-cpu` | `*-intel-cpu.axino` (`AXINO6M`) | Dedicated Intel x86-64 Linux runtime (`-mavx2 -mfma -fopenmp`): explicit `<immintrin.h>` AVX2+FMA3 fused MXFP6 `E2M3` GEMV (L1 LUT + factored `E8M0` scale) + L3-resident KV cache |
 | **CPU Trainer / Fallback** | `output/cuda/build/axino-cpu` | All 3 rungs (`1p`, `bigram`, `1m`) | Pure C++20 (`g++`/`clang++`, zero CUDA required) OpenMP + 4×4 register-tiled GEMM CPU trainer & fallback sampler |
-| **Standard Candles Bench** | `output/cuda/build/axino-bench` | Any `*-intel-cpu.axino` | Fixed 32-item zero-shot benchmark + held-out FineWeb-Edu `val_ce`/`val_ppl` + Intel CPU AVX2+FMA3 decode/prefill `tok/s`, TTFT, RAM, and Pareto score (`cuda/SCALING_LADDER.md`) |
+| **Three-Exam Quality Bench** | `output/cuda/build/axino-bench` | Any `*-intel-cpu.axino` | Exam 1 held-out FineWeb-Edu `val_ce`/`val_ppl`/`val_bpb`, Exam 2 64 harder quality probes, Exam 3 greedy generation diversity, plus Intel CPU AVX2+FMA3 decode/prefill `tok/s`, TTFT, RAM, and Pareto score (`cuda/SCALING_LADDER.md`) |
 
 ## Layout
 
@@ -33,6 +33,7 @@ cuda/
     export_targets.hpp     # Auto-exports 3 target relics: cuda, apple-silicon, intel-linux-cpu
     infer_cuda.cuh         # Dedicated KV-cached warp-shuffle MXFP6 CUDA inference engine
     infer_intel_cpu.hpp    # Dedicated KV-cached AVX2+FMA3 MXFP6 Intel x86-64 Linux CPU engine
+    quality_probes.hpp     # Fixed 64-item quality probes + 8 generation prompts
     cpu_models.hpp         # Fast pure C++20 OpenMP + AVX2/FMA CPU backends for all 3 rungs
   src/
     model_1p.cu            # Rung 0 CUDA kernels
@@ -69,7 +70,7 @@ make -C cuda                 # Linux: CUDA + Intel CPU binaries | macOS: Apple M
 make -C cuda infer           # build optimized inference binaries for current OS
 make -C cuda intel-cpu       # build Intel x86-64 Linux AVX2+FMA3 inference binary (output/cuda/build/axino-infer-intel-cpu)
 make -C cuda metal           # macOS only: build Apple Silicon Metal binary (output/cuda/build/axino-infer-apple)
-make -C cuda bench           # build Standard Candles CPU benchmark (output/cuda/build/axino-bench)
+make -C cuda bench           # build three-exam quality CPU benchmark (output/cuda/build/axino-bench)
 make -C cuda test            # run all 8 test suites (host + bench + cpu + 1p + bigram + 1m + mxfp6 + 3-target infer)
 make -C cuda test-cpu        # run CPU-only test suites (host + cpu, no GPU required)
 make -C cuda run             # 100-step axino-1p GPU smoke
@@ -127,7 +128,7 @@ Causal attention in `axino-1m` runs in fused FlashAttention-style FP32 kernels (
 
 ## `1M → 128M` Model Scaling Regression (`release/0.0.2`)
 
-See [SCALING_LADDER.md](SCALING_LADDER.md) for the complete `1M → 2M → 4M → 8M → 16M → 32M → 64M → 128M` FineWeb-Edu training commands, Smoke (`2×`) / Chinchilla (`20×`) / Overtrain (`50×`) / Supertrain (`100×`) token budgets, `--regime all`, layer-depth sweep matrix, and Standard Candles CPU benchmark runner (`cuda/scripts/run_scaling_ladder.sh`).
+See [SCALING_LADDER.md](SCALING_LADDER.md) for the complete `1M → 2M → 4M → 8M → 16M → 32M → 64M → 128M` FineWeb-Edu training commands, Smoke (`2×`) / Chinchilla (`20×`) / Overtrain (`50×`) / Supertrain (`100×`) token budgets, `--regime all`, layer-depth sweep matrix, and three-exam quality CPU benchmark runner (`cuda/scripts/run_scaling_ladder.sh`).
 
 ## Train on CUDA → Auto-Export & Run 3 Optimized Inference Targets
 
