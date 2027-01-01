@@ -6,7 +6,7 @@
 
 ## 1. Prepare FineWeb-Edu Data (Per-Rung Train Prefix + Shared Held-Out Tail)
 
-Using one consistent `4,096`-token SentencePiece vocabulary (`data/tokenizer/axion4k.{model,vocab}`) across all 8 rungs guarantees that **FineWeb-Edu validation cross-entropy (`val_ce`)**, **perplexity (`val_ppl`)**, **bits-per-byte (`val_bpb`)**, and the **three-exam quality suite** are **100% apples-to-apples comparable** from `1M` to `128M`.
+Using one consistent `4,096`-token SentencePiece vocabulary (`data/tokenizer/axion4k.{model,vocab}`) across all 8 rungs guarantees that **FineWeb-Edu validation cross-entropy (`val_ce`)**, **perplexity (`val_ppl`)**, **bits-per-byte (`val_bpb`)**, **BLiMP**, and **ARC-Easy** scores are **100% apples-to-apples comparable** from `1M` to `128M`.
 
 Each rung gets its own corpus:
 
@@ -142,13 +142,14 @@ Prepares the 4K tokenizer + FineWeb-Edu corpus (with automatic `--resume` if int
   --run-name axino-128m-c20
 ```
 
-After each run, score its exported Intel Linux CPU target (`*-intel-cpu.axino`) with **Axino Standard Candles**:
+After each run, score its exported Intel Linux CPU target (`*-intel-cpu.axino`) with the quality bench, including official BLiMP and ARC-Easy:
 
 ```bash
 ./output/cuda/build/axino-bench \
   --relic output/relics/<run-name>/targets/intel-cpu/<run-name>-intel-cpu.axino \
   --label <run-name> \
   --data "$DATA" --val-tokens "$VAL" --vocab "$VOCAB" \
+  --blimp data/evals/blimp.jsonl --arc-easy data/evals/arc_easy.jsonl \
   --trained-tokens <tokens> \
   --out-jsonl output/cuda/reports/scaling_ladder.jsonl
 ```
@@ -172,15 +173,17 @@ At a fixed parameter budget, **shallow/wide** models have fewer sequential layer
 
 ---
 
-## 5. What `axino-bench` Measures (Three Exams)
+## 5. What `axino-bench` Measures
 
-Every model is scored on the exact deployed **Intel x86-64 Linux AVX2+FMA3 MXFP6 KV-cached** runtime (`IntelCpuInferEngine`). Each run takes the same three exams:
+Every model is scored on the exact deployed **Intel x86-64 Linux AVX2+FMA3 MXFP6 KV-cached** runtime (`IntelCpuInferEngine`). Each run takes the same exams:
 
 1. **Exam 1 — Held-out FineWeb-Edu (`val_ce`, `val_ppl`, `val_bpb`):** Deterministic teacher-forced evaluation on the shared 10M-token validation tail. Default slice is `64` sequences of length `512`. Bits-per-byte uses the decoded UTF-8 length of the scored tokens, so scores stay comparable even if tokenization differs.
 2. **Exam 2 — 64 harder quality probes (`probe_acc_pct`, `probe_margin`, per-category accuracies):** Zero-shot minimal-pair log-likelihood on closer distractors than the original candles, 16 items each in science, reasoning, grammar, and math/code. Random baseline = `50.0%`.
 3. **Exam 3 — Generation quality (`gen_distinct1`, `gen_distinct2`, `gen_repeat_pct`, `gen_mean_logprob`):** Greedy decode of `64` tokens from 8 fixed prompts. Distinct-n measures diversity; repeat percent catches stuck loops.
+4. **Exam 4 — Official BLiMP (`blimp_acc_pct`, `blimp_margin`):** 66,993 linguistic minimal pairs from `nyu-mll/blimp` after dropping 7 identical good/bad rows. The model must assign higher sentence log-likelihood to the grammatical sentence. Random baseline = `50.0%`. Prepared by `scripts/prepare_eval_sets.py` into `data/evals/blimp.jsonl`.
+5. **Exam 5 — Official ARC-Easy (`arc_easy_acc_pct`, `arc_easy_acc_norm_pct`):** 2,376 AI2 ARC-Easy test questions, scored zero-shot with the lm-eval prompt `Question: …\nAnswer:`. Reports raw accuracy and length-normalized accuracy. Random baseline ≈ `25%`. Prepared into `data/evals/arc_easy.jsonl`.
 
-The original **32 Standard Candles** (`candle_acc_pct`, `candle_margin`) are still logged for continuity. Speed and memory are unchanged: `cpu_decode_tok_s`, `cpu_prefill_tok_s`, `ttft_ms`, `relic_mb`, `cpu_ram_mb`.
+BLiMP and ARC-Easy are evaluation-only. Do not mix them into training corpora. The original **32 Standard Candles** (`candle_acc_pct`, `candle_margin`) are still logged for continuity. Speed and memory are unchanged: `cpu_decode_tok_s`, `cpu_prefill_tok_s`, `ttft_ms`, `relic_mb`, `cpu_ram_mb`.
 
 **Quality score** averages the three exams on a 0–100 scale:
 

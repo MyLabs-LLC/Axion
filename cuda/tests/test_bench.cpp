@@ -1,3 +1,4 @@
+#include "eval_sets.hpp"
 #include "quality_probes.hpp"
 #include "standard_candles.hpp"
 #include "tokenizer_vocab.hpp"
@@ -46,6 +47,33 @@ void test_quality_probes_contract() {
     }
 }
 
+void test_eval_sets_jsonl_loaders() {
+    const auto dir = std::filesystem::temp_directory_path();
+    const auto blimp_path = dir / "axino_blimp_test.jsonl";
+    const auto arc_path = dir / "axino_arc_easy_test.jsonl";
+    {
+        std::ofstream out(blimp_path);
+        out << "{\"uid\": \"adjunct_island\", \"field\": \"syntax\", "
+               "\"good\": \"Who should Derek hug after shocking Richard?\", "
+               "\"bad\": \"Who should Derek hug Richard after shocking?\"}\n";
+    }
+    {
+        std::ofstream out(arc_path);
+        out << "{\"id\": \"Mercury_1\", \"question\": \"Why is the sky blue?\", "
+               "\"choices\": [\"Rayleigh scattering\", \"The ocean reflects\"], "
+               "\"labels\": [\"A\", \"B\"], \"answer\": \"A\"}\n";
+    }
+    const auto blimp = axino::load_blimp_jsonl(blimp_path);
+    expect(blimp.size() == 1, "BLiMP loader must read one pair");
+    expect(blimp[0].uid == "adjunct_island" && blimp[0].good != blimp[0].bad, "BLiMP pair fields mismatch");
+    const auto arc = axino::load_arc_easy_jsonl(arc_path);
+    expect(arc.size() == 1, "ARC-Easy loader must read one item");
+    expect(arc[0].choices.size() == 2 && arc[0].answer == "A", "ARC-Easy item fields mismatch");
+    expect(arc[0].choices[0] == "Rayleigh scattering", "ARC-Easy choice text mismatch");
+    std::filesystem::remove(blimp_path);
+    std::filesystem::remove(arc_path);
+}
+
 void test_vocab_tokenizer_byte_and_spm() {
     // 1. Byte mode
     axino::VocabTokenizer byte_tok(256);
@@ -78,6 +106,7 @@ int main() {
     try {
         test_standard_candles_contract();
         test_quality_probes_contract();
+        test_eval_sets_jsonl_loaders();
         test_vocab_tokenizer_byte_and_spm();
         std::printf("ALL AXINO BENCHMARK CONTRACT TESTS PASSED\n");
         return 0;

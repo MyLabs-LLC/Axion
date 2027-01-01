@@ -3,7 +3,7 @@ set -euo pipefail
 
 # Axino 1M -> 128M Scaling Regression & Layer-Depth Sweep Runner (release/0.0.2)
 # Trains each rung on CUDA in OCP MXFP6, auto-exports all 3 inference targets
-# (CUDA, Apple Silicon Metal, Intel Linux CPU), scores the three-exam quality suite,
+# (CUDA, Apple Silicon Metal, Intel Linux CPU), scores the quality suite including BLiMP and ARC-Easy,
 # and prints the live Pareto scaling table.
 #
 # Safe to rerun after a crash or Ctrl-C: training passes --resume (continues from the newest
@@ -28,6 +28,8 @@ UV_BIN="${AXION_UV:-$(command -v uv 2>/dev/null || echo "${HOME}/.local/bin/uv")
 VAL_SEQS="64"
 EVAL_SEQ_LEN="512"
 GEN_TOKENS="64"
+BLIMP_PATH="data/evals/blimp.jsonl"
+ARC_EASY_PATH="data/evals/arc_easy.jsonl"
 
 usage() {
     cat <<EOF
@@ -39,7 +41,7 @@ Usage: $0 [options]
   --data PATH         FineWeb-Edu memmap (.bin). Default: per-rung corpus under data/rungs/<regime>/
   --dtype TYPE        uint16 or uint8 (default: uint16)
   --val-tokens N      Held-out validation tail token count (default: 10000000)
-  --vocab PATH        SentencePiece .vocab file for the three-exam quality suite
+  --vocab PATH        SentencePiece .vocab file for the quality suite
                       (default: data/tokenizer/axion4k.vocab)
   --allow-synthetic   Allow synthetic corpus when the FineWeb-Edu memmap is missing
   --out-jsonl PATH    Benchmark JSONL report path (default: output/cuda/reports/scaling_ladder.jsonl)
@@ -96,6 +98,12 @@ if [[ "${DRY_RUN}" -eq 0 ]]; then
 fi
 
 cd "${REPO_ROOT}"
+
+if [[ "${DRY_RUN}" -eq 1 ]]; then
+    echo "Would prepare official BLiMP and ARC-Easy eval sets under data/evals/"
+else
+    "${UV_BIN}" run --python 3.14 scripts/prepare_eval_sets.py
+fi
 
 # Emit "variant d L H ff S mb nm lr min_lr c2_steps c20_steps c50_steps c100_steps" lines for a rung
 rung_specs() {
@@ -246,6 +254,8 @@ for REGIME in "${REGIMES[@]}"; do
                 --val-seqs "${VAL_SEQS}"
                 --eval-seq-len "${EVAL_SEQ_LEN}"
                 --gen-tokens "${GEN_TOKENS}"
+                --blimp "${BLIMP_PATH}"
+                --arc-easy "${ARC_EASY_PATH}"
                 --out-jsonl "${OUT_JSONL}"
             )
             if [[ -n "${rung_data}" ]]; then
@@ -273,7 +283,7 @@ for REGIME in "${REGIMES[@]}"; do
                 if [[ -f "${OUT_JSONL}" ]]; then
                     quality_row="$(grep -F "\"label\": \"${run_name}\"" "${OUT_JSONL}" | tail -n 1 || true)"
                 fi
-                if [[ -n "${quality_row}" && "${quality_row}" != *'"val_ce": 0.0000'* && "${quality_row}" == *'"probe_acc_pct"'* && "${quality_row}" == *'"val_bpb"'* && "${quality_row}" == *'"gen_distinct2"'* ]]; then
+                if [[ -n "${quality_row}" && "${quality_row}" != *'"val_ce": 0.0000'* && "${quality_row}" == *'"probe_acc_pct"'* && "${quality_row}" == *'"val_bpb"'* && "${quality_row}" == *'"gen_distinct2"'* && "${quality_row}" == *'"blimp_acc_pct"'* && "${quality_row}" == *'"arc_easy_acc_pct"'* ]]; then
                     echo "    quality benchmark row already in ${OUT_JSONL}; skipping benchmark"
                 else
                     if [[ -n "${quality_row}" ]]; then

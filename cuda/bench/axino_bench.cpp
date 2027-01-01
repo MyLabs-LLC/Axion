@@ -1,17 +1,21 @@
-// Axino three-exam quality benchmark (Pure C++20, AVX2+FMA3 + OpenMP)
+// Axino quality benchmark (Pure C++20, AVX2+FMA3 + OpenMP)
 // Scores any AXINO6M relic (*-intel-cpu.axino or final-mxfp6.bin) on:
 //   Exam 1. Held-out FineWeb-Edu CE / perplexity / bits-per-byte
 //   Exam 2. Fixed 64-item harder minimal-pair quality probes
 //   Exam 3. Deterministic generation: distinct-1/2, repetition, mean logprob
+//   Exam 4. Official BLiMP linguistic minimal pairs
+//   Exam 5. Official ARC-Easy multiple choice
 // Plus Intel CPU decode/prefill speed, relic size, RAM, and composite scores.
 
 #include "data.hpp"
+#include "eval_sets.hpp"
 #include "infer_intel_cpu.hpp"
 #include "quality_probes.hpp"
 #include "standard_candles.hpp"
 #include "tokenizer_vocab.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -42,6 +46,11 @@ struct BenchConfig {
     std::string dtype = "uint16";
     size_t val_tokens = 0;
     std::string vocab_path;
+    std::string blimp_path = "data/evals/blimp.jsonl";
+    std::string arc_easy_path = "data/evals/arc_easy.jsonl";
+    int blimp_limit = 0;
+    int arc_limit = 0;
+    bool skip_third_party = false;
     std::string out_jsonl = "output/cuda/reports/scaling_ladder.jsonl";
     std::string show_table_path;
     uint64_t trained_tokens = 0;
@@ -90,6 +99,17 @@ struct BenchResult {
     double gen_distinct2 = 0.0;
     double gen_repeat_pct = 0.0;
     double gen_mean_logprob = 0.0;
+    bool has_blimp = false;
+    int blimp_correct = 0;
+    int blimp_total = 0;
+    double blimp_acc = 0.0;
+    double blimp_margin = 0.0;
+    bool has_arc = false;
+    int arc_correct = 0;
+    int arc_norm_correct = 0;
+    int arc_total = 0;
+    double arc_acc = 0.0;
+    double arc_acc_norm = 0.0;
     double quality_score = 0.0;
     bool has_candles = false;
     int candle_correct = 0;
@@ -115,12 +135,21 @@ double log_prob_of_target(const std::vector<float>& logits, uint32_t target) {
     return static_cast<double>(logits[target] - max_l) - std::log(sum_e);
 }
 
-// Evaluates mean log-probability of `continuation` tokens given `prompt` tokens.
-double score_continuation(axino::IntelCpuInferEngine& eng,
-                          const std::vector<uint32_t>& prompt,
-                          const std::vector<uint32_t>& cont) {
+struct ContinuationScore {
+    double sum_lp = -100.0;
+    int scored = 0;
+    [[nodiscard]] double mean() const {
+        return scored > 0 ? (sum_lp / static_cast<double>(scored)) : -100.0;
+    }
+};
+
+// Evaluates log-probability of `continuation` tokens given `prompt` tokens.
+ContinuationScore score_continuation_stats(axino::IntelCpuInferEngine& eng,
+                                           const std::vector<uint32_t>& prompt,
+                                           const std::vector<uint32_t>& cont) {
+    ContinuationScore out{};
     if (prompt.empty() || cont.empty()) {
-        return -100.0;
+        return out;
     }
     const uint32_t max_pos = eng.header().seq_len;
     uint32_t pos = 0;
@@ -129,6 +158,7 @@ double score_continuation(axino::IntelCpuInferEngine& eng,
         if (pos >= max_pos) break;
         logits = &eng.forward_token(tok, pos++);
     }
+    if (logits == nullptr) return out;
     double sum_lp = 0.0;
     int scored = 0;
     for (size_t i = 0; i < cont.size() && pos < max_pos; ++i) {
@@ -138,7 +168,23 @@ double score_continuation(axino::IntelCpuInferEngine& eng,
             logits = &eng.forward_token(cont[i], pos++);
         }
     }
-    return scored > 0 ? (sum_lp / static_cast<double>(scored)) : -100.0;
+    out.sum_lp = scored > 0 ? sum_lp : -100.0;
+    out.scored = scored;
+    return out;
+}
+
+double score_continuation(axino::IntelCpuInferEngine& eng,
+                          const std::vector<uint32_t>& prompt,
+                          const std::vector<uint32_t>& cont) {
+    return score_continuation_stats(eng, prompt, cont).mean();
+}
+
+double score_sentence_sum(axino::IntelCpuInferEngine& eng,
+                          const std::vector<uint32_t>& tokens,
+                          uint32_t prefix_id) {
+    if (tokens.empty()) return -100.0;
+    const std::vector<uint32_t> prompt{prefix_id};
+    return score_continuation_stats(eng, prompt, tokens).sum_lp;
 }
 
 double bits_per_byte(double nll_nats, size_t bytes) {
@@ -243,6 +289,122 @@ GenerationScore score_generation(axino::IntelCpuInferEngine& eng,
     return out;
 }
 
+struct PairExamScore {
+    int correct = 0;
+    int total = 0;
+    double margin = 0.0;
+};
+
+PairExamScore score_blimp(const std::string& relic_path,
+                          const axino::VocabTokenizer& tok,
+                          const std::vector<axino::BlimpItem>& items,
+                          int limit) {
+    PairExamScore out{};
+    const int n = limit > 0 ? std::min(limit, static_cast<int>(items.size())) : static_cast<int>(items.size());
+    double margin_sum = 0.0;
+    int correct = 0;
+    constexpr uint32_t kEos = 0u;
+    std::atomic<int> done{0};
+#ifdef _OPENMP
+#pragma omp parallel reduction(+ : correct, margin_sum)
+#endif
+    {
+        axino::IntelCpuInferEngine eng(relic_path);
+#ifdef _OPENMP
+#pragma omp for schedule(dynamic, 32)
+#endif
+        for (int i = 0; i < n; ++i) {
+            const auto& item = items[static_cast<size_t>(i)];
+            const auto good = tok.encode(item.good, /*prepend_space_marker=*/true);
+            const auto bad = tok.encode(item.bad, /*prepend_space_marker=*/true);
+            const double lp_good = score_sentence_sum(eng, good, kEos);
+            const double lp_bad = score_sentence_sum(eng, bad, kEos);
+            if (lp_good > lp_bad) ++correct;
+            margin_sum += (lp_good - lp_bad);
+            const int seen = done.fetch_add(1) + 1;
+            if (seen % 5000 == 0 || seen == n) {
+                std::fprintf(stderr, "  BLiMP progress: %d/%d\n", seen, n);
+            }
+        }
+    }
+    out.correct = correct;
+    out.total = n;
+    out.margin = out.total > 0 ? margin_sum / static_cast<double>(out.total) : 0.0;
+    return out;
+}
+
+struct ArcExamScore {
+    int correct = 0;
+    int norm_correct = 0;
+    int total = 0;
+};
+
+ArcExamScore score_arc_easy(const std::string& relic_path,
+                            const axino::VocabTokenizer& tok,
+                            const std::vector<axino::ArcEasyItem>& items,
+                            int limit) {
+    ArcExamScore out{};
+    const int n = limit > 0 ? std::min(limit, static_cast<int>(items.size())) : static_cast<int>(items.size());
+    int correct = 0;
+    int norm_correct = 0;
+    int total = 0;
+    std::atomic<int> done{0};
+#ifdef _OPENMP
+#pragma omp parallel reduction(+ : correct, norm_correct, total)
+#endif
+    {
+        axino::IntelCpuInferEngine eng(relic_path);
+#ifdef _OPENMP
+#pragma omp for schedule(dynamic, 8)
+#endif
+        for (int i = 0; i < n; ++i) {
+            const auto& item = items[static_cast<size_t>(i)];
+            int gold = -1;
+            for (size_t c = 0; c < item.labels.size(); ++c) {
+                if (item.labels[c] == item.answer) gold = static_cast<int>(c);
+            }
+            const int seen = done.fetch_add(1) + 1;
+            if (gold < 0) {
+                if (seen % 200 == 0 || seen == n) {
+                    std::fprintf(stderr, "  ARC-Easy progress: %d/%d\n", seen, n);
+                }
+                continue;
+            }
+            const std::string prompt = "Question: " + item.question + "\nAnswer:";
+            const auto p_toks = tok.encode(prompt, /*prepend_space_marker=*/true);
+            int best = 0;
+            int best_norm = 0;
+            double best_lp = -std::numeric_limits<double>::infinity();
+            double best_norm_lp = -std::numeric_limits<double>::infinity();
+            for (size_t c = 0; c < item.choices.size(); ++c) {
+                std::string choice = item.choices[c];
+                if (choice.empty() || choice.front() != ' ') choice.insert(choice.begin(), ' ');
+                const auto c_toks = tok.encode(choice, /*prepend_space_marker=*/false);
+                const ContinuationScore sc = score_continuation_stats(eng, p_toks, c_toks);
+                const double norm = sc.sum_lp / static_cast<double>(std::max<size_t>(1, item.choices[c].size()));
+                if (sc.sum_lp > best_lp) {
+                    best_lp = sc.sum_lp;
+                    best = static_cast<int>(c);
+                }
+                if (norm > best_norm_lp) {
+                    best_norm_lp = norm;
+                    best_norm = static_cast<int>(c);
+                }
+            }
+            if (best == gold) ++correct;
+            if (best_norm == gold) ++norm_correct;
+            ++total;
+            if (seen % 200 == 0 || seen == n) {
+                std::fprintf(stderr, "  ARC-Easy progress: %d/%d\n", seen, n);
+            }
+        }
+    }
+    out.correct = correct;
+    out.norm_correct = norm_correct;
+    out.total = total;
+    return out;
+}
+
 double exam_quality_score(const BenchResult& res) {
     double sum = 0.0;
     int n = 0;
@@ -296,12 +458,12 @@ void print_table_from_jsonl(const std::filesystem::path& path) {
     };
 
     std::printf(
-        "| Label | Params | Shape (d/L/H) | Train Tok | Val CE | Val BPB | Probes | Gen D2 | CPU tok/s | Quality |\n"
-        "|---|---:|---|---:|---:|---:|---:|---:|---:|---:|\n");
+        "| Label | Params | Shape (d/L/H) | Train Tok | Val CE | Val BPB | Probes | Gen D2 | BLiMP | ARC-Easy | CPU tok/s | Quality |\n"
+        "|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n");
     std::string line;
     while (std::getline(in, line)) {
         if (line.empty() || line[0] != '{') continue;
-        std::printf("| %s | %s | %s/%s/%s | %s | %s | %s | %s | %s | %s | %s |\n",
+        std::printf("| %s | %s | %s/%s/%s | %s | %s | %s | %s | %s | %s | %s | %s | %s |\n",
                     extract_str(line, "label").c_str(),
                     extract_num(line, "params").c_str(),
                     extract_num(line, "d_model").c_str(),
@@ -312,6 +474,8 @@ void print_table_from_jsonl(const std::filesystem::path& path) {
                     extract_num(line, "val_bpb").c_str(),
                     extract_num(line, "probe_acc_pct").c_str(),
                     extract_num(line, "gen_distinct2").c_str(),
+                    extract_num(line, "blimp_acc_pct").c_str(),
+                    extract_num(line, "arc_easy_acc_pct").c_str(),
                     extract_num(line, "cpu_decode_tok_s").c_str(),
                     extract_num(line, "quality_score").c_str());
     }
@@ -338,6 +502,11 @@ BenchConfig parse_args(int argc, char** argv) {
                 "  --val-seqs N          Number of held-out validation sequences (default: 64)\n"
                 "  --eval-seq-len N      Validation sequence length (default: 512)\n"
                 "  --gen-tokens N        Greedy tokens generated per fixed prompt (default: 64)\n"
+                "  --blimp PATH          Official BLiMP JSONL (default: data/evals/blimp.jsonl)\n"
+                "  --arc-easy PATH       Official ARC-Easy JSONL (default: data/evals/arc_easy.jsonl)\n"
+                "  --blimp-limit N       Score only the first N BLiMP pairs (default: all)\n"
+                "  --arc-limit N         Score only the first N ARC-Easy items (default: all)\n"
+                "  --skip-third-party    Skip BLiMP and ARC-Easy even if the JSONL files exist\n"
                 "  --prefill-len N       Prefill prompt length for TTFT benchmark (default: 64)\n"
                 "  --decode-tokens N     KV-cached decode tokens for CPU tok/s (default: 128)\n"
                 "  --threads N           OpenMP threads (default: all cores)\n"
@@ -357,6 +526,16 @@ BenchConfig parse_args(int argc, char** argv) {
             cfg.val_tokens = static_cast<size_t>(std::stoull(need(i, a)));
         } else if (a == "--vocab") {
             cfg.vocab_path = need(i, a);
+        } else if (a == "--blimp") {
+            cfg.blimp_path = need(i, a);
+        } else if (a == "--arc-easy") {
+            cfg.arc_easy_path = need(i, a);
+        } else if (a == "--blimp-limit") {
+            cfg.blimp_limit = std::stoi(need(i, a));
+        } else if (a == "--arc-limit") {
+            cfg.arc_limit = std::stoi(need(i, a));
+        } else if (a == "--skip-third-party") {
+            cfg.skip_third_party = true;
         } else if (a == "--trained-tokens") {
             cfg.trained_tokens = static_cast<uint64_t>(std::stoull(need(i, a)));
         } else if (a == "--val-seqs") {
@@ -500,6 +679,31 @@ int main(int argc, char** argv) {
             res.gen_distinct2 = gen.distinct2;
             res.gen_repeat_pct = gen.repeat_pct;
             res.gen_mean_logprob = gen.mean_logprob;
+
+            if (!cfg.skip_third_party) {
+#ifdef _OPENMP
+                omp_set_max_active_levels(1);
+#endif
+                if (!cfg.blimp_path.empty() && std::filesystem::exists(cfg.blimp_path)) {
+                    const auto items = axino::load_blimp_jsonl(cfg.blimp_path);
+                    const PairExamScore blimp = score_blimp(cfg.relic_path, tok, items, cfg.blimp_limit);
+                    res.has_blimp = blimp.total > 0;
+                    res.blimp_correct = blimp.correct;
+                    res.blimp_total = blimp.total;
+                    res.blimp_acc = static_cast<double>(blimp.correct) / static_cast<double>(std::max(1, blimp.total));
+                    res.blimp_margin = blimp.margin;
+                }
+                if (!cfg.arc_easy_path.empty() && std::filesystem::exists(cfg.arc_easy_path)) {
+                    const auto items = axino::load_arc_easy_jsonl(cfg.arc_easy_path);
+                    const ArcExamScore arc = score_arc_easy(cfg.relic_path, tok, items, cfg.arc_limit);
+                    res.has_arc = arc.total > 0;
+                    res.arc_correct = arc.correct;
+                    res.arc_norm_correct = arc.norm_correct;
+                    res.arc_total = arc.total;
+                    res.arc_acc = static_cast<double>(arc.correct) / static_cast<double>(std::max(1, arc.total));
+                    res.arc_acc_norm = static_cast<double>(arc.norm_correct) / static_cast<double>(std::max(1, arc.total));
+                }
+            }
         }
 
         // 3. Intel CPU Prefill (TTFT) & KV-Cached Decode Speed Benchmark
@@ -541,7 +745,7 @@ int main(int argc, char** argv) {
 
         // Print summary
         std::printf(
-            "=== Axino Three-Exam Quality Benchmark [%s] ===\n"
+            "=== Axino Quality Benchmark [%s] ===\n"
             "  Engine : Intel Linux CPU (%s, %d threads) | Relic: %s\n"
             "  Model  : params=%ju (V=%u d=%u L=%u H=%u ff=%u S=%u) | step=%ju | train_tok=%ju\n"
             "  Memory : MXFP6 relic=%.2f MiB | total CPU RAM=%.2f MiB\n",
@@ -585,6 +789,20 @@ int main(int argc, char** argv) {
                         res.gen_distinct2,
                         res.gen_repeat_pct,
                         res.gen_mean_logprob);
+        }
+        if (res.has_blimp) {
+            std::printf("  Exam 4 : BLiMP %d/%d (%.1f%%) | mean_margin=%+.4f nats | chance=50.0%%\n",
+                        res.blimp_correct,
+                        res.blimp_total,
+                        res.blimp_acc * 100.0,
+                        res.blimp_margin);
+        }
+        if (res.has_arc) {
+            std::printf("  Exam 5 : ARC-Easy acc %d/%d (%.1f%%) | acc_norm=%.1f%% | chance≈25.0%%\n",
+                        res.arc_correct,
+                        res.arc_total,
+                        res.arc_acc * 100.0,
+                        res.arc_acc_norm * 100.0);
         }
         if (res.has_candles) {
             std::printf("  Candles: %d/%d (%.1f%%) | mean_margin=%+.4f nats\n",
@@ -643,6 +861,12 @@ int main(int argc, char** argv) {
                 << "\"gen_distinct2\": " << (res.has_gen ? res.gen_distinct2 : 0.0) << ", "
                 << "\"gen_repeat_pct\": " << std::setprecision(1) << (res.has_gen ? res.gen_repeat_pct : 0.0) << ", "
                 << "\"gen_mean_logprob\": " << std::setprecision(4) << (res.has_gen ? res.gen_mean_logprob : 0.0) << ", "
+                << "\"blimp_acc_pct\": " << std::setprecision(1) << (res.has_blimp ? res.blimp_acc * 100.0 : 0.0) << ", "
+                << "\"blimp_margin\": " << std::setprecision(4) << (res.has_blimp ? res.blimp_margin : 0.0) << ", "
+                << "\"blimp_total\": " << res.blimp_total << ", "
+                << "\"arc_easy_acc_pct\": " << std::setprecision(1) << (res.has_arc ? res.arc_acc * 100.0 : 0.0) << ", "
+                << "\"arc_easy_acc_norm_pct\": " << (res.has_arc ? res.arc_acc_norm * 100.0 : 0.0) << ", "
+                << "\"arc_easy_total\": " << res.arc_total << ", "
                 << "\"quality_score\": " << std::setprecision(2) << res.quality_score << ", "
                 << "\"candle_acc_pct\": " << std::setprecision(1) << (res.has_candles ? res.candle_acc * 100.0 : 0.0) << ", "
                 << "\"candle_margin\": " << std::setprecision(4) << (res.has_candles ? res.candle_margin : 0.0) << ", "
