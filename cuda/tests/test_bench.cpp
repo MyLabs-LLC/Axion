@@ -8,6 +8,7 @@
 #include <fstream>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace {
 
@@ -72,6 +73,15 @@ void test_eval_sets_jsonl_loaders() {
     expect(arc[0].choices[0] == "Rayleigh scattering", "ARC-Easy choice text mismatch");
     std::filesystem::remove(blimp_path);
     std::filesystem::remove(arc_path);
+
+    std::vector<axino::BlimpItem> items = {
+        {"a", "syntax", "good1", "bad1"},
+        {"a", "syntax", "good2", "bad2"},
+        {"b", "syntax", "good3", "bad3"},
+    };
+    const auto subset = axino::subset_blimp_per_uid(items, 1);
+    expect(subset.size() == 2 && subset[0].good == "good1" && subset[1].good == "good3",
+           "BLiMP per-uid subset must keep the first N pairs of each phenomenon");
 }
 
 void test_vocab_tokenizer_byte_and_spm() {

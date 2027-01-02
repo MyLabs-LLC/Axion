@@ -180,10 +180,12 @@ Every model is scored on the exact deployed **Intel x86-64 Linux AVX2+FMA3 MXFP6
 1. **Exam 1 — Held-out FineWeb-Edu (`val_ce`, `val_ppl`, `val_bpb`):** Deterministic teacher-forced evaluation on the shared 10M-token validation tail. Default slice is `64` sequences of length `512`. Bits-per-byte uses the decoded UTF-8 length of the scored tokens, so scores stay comparable even if tokenization differs.
 2. **Exam 2 — 64 harder quality probes (`probe_acc_pct`, `probe_margin`, per-category accuracies):** Zero-shot minimal-pair log-likelihood on closer distractors than the original candles, 16 items each in science, reasoning, grammar, and math/code. Random baseline = `50.0%`.
 3. **Exam 3 — Generation quality (`gen_distinct1`, `gen_distinct2`, `gen_repeat_pct`, `gen_mean_logprob`):** Greedy decode of `64` tokens from 8 fixed prompts. Distinct-n measures diversity; repeat percent catches stuck loops.
-4. **Exam 4 — Official BLiMP (`blimp_acc_pct`, `blimp_margin`):** 66,993 linguistic minimal pairs from `nyu-mll/blimp` after dropping 7 identical good/bad rows. The model must assign higher sentence log-likelihood to the grammatical sentence. Random baseline = `50.0%`. Prepared by `scripts/prepare_eval_sets.py` into `data/evals/blimp.jsonl`.
+4. **Exam 4 — Official BLiMP (`blimp_acc_pct`, `blimp_margin`):** Linguistic minimal pairs from `nyu-mll/blimp`. During the ladder sweep, each run scores a fixed subset of the first `50` pairs per phenomenon (`3,350` pairs) and labels the row `blimp_full: false`. After the sweep, Pareto winners are re-scored on the full `66,993` pairs. Random baseline = `50.0%`. Prepared by `scripts/prepare_eval_sets.py` into `data/evals/blimp.jsonl`.
 5. **Exam 5 — Official ARC-Easy (`arc_easy_acc_pct`, `arc_easy_acc_norm_pct`):** 2,376 AI2 ARC-Easy test questions, scored zero-shot with the lm-eval prompt `Question: …\nAnswer:`. Reports raw accuracy and length-normalized accuracy. Random baseline ≈ `25%`. Prepared into `data/evals/arc_easy.jsonl`.
 
-BLiMP and ARC-Easy are evaluation-only. Do not mix them into training corpora. The original **32 Standard Candles** (`candle_acc_pct`, `candle_margin`) are still logged for continuity. Speed and memory are unchanged: `cpu_decode_tok_s`, `cpu_prefill_tok_s`, `ttft_ms`, `relic_mb`, `cpu_ram_mb`.
+Quality exams run on the CUDA relic with default batch `128`. Each model then gets an Intel CPU speed test: `128` prefill tokens and `256` decode tokens, median of 3 passes, reporting decode tok/s and TTFT on `1` CPU thread and on `4` CPU threads.
+
+BLiMP and ARC-Easy are evaluation-only. Do not mix them into training corpora. The original **32 Standard Candles** (`candle_acc_pct`, `candle_margin`) are still logged for continuity. Speed and memory: `cpu1_decode_tok_s`, `cpu4_decode_tok_s`, `cpu1_ttft_ms`, `cpu4_ttft_ms`, `relic_mb`, `cpu_ram_mb`. `cpu_decode_tok_s` remains the 1-CPU decode rate.
 
 **Quality score** averages the three exams on a 0–100 scale:
 

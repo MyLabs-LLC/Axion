@@ -67,11 +67,14 @@ int main(int argc, char** argv) {
             throw std::invalid_argument("--relic PATH is required");
         }
 
+        axino::intel_cpu_kernels::configure_intel_openmp_runtime();
         int n_threads = 1;
 #ifdef _OPENMP
         if (threads > 0) omp_set_num_threads(threads);
         n_threads = omp_get_max_threads();
 #endif
+        axino::intel_cpu_kernels::select_quiet_decode_cores(n_threads);
+        axino::intel_cpu_kernels::pin_thread_to_physical_core(0);
 
         axino::IntelCpuInferEngine engine(relic_path);
         const auto& h = engine.header();

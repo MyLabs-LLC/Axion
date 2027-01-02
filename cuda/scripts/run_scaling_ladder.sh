@@ -30,6 +30,7 @@ EVAL_SEQ_LEN="512"
 GEN_TOKENS="64"
 BLIMP_PATH="data/evals/blimp.jsonl"
 ARC_EASY_PATH="data/evals/arc_easy.jsonl"
+BLIMP_PER_UID="50"
 
 usage() {
     cat <<EOF
@@ -254,7 +255,9 @@ for REGIME in "${REGIMES[@]}"; do
                 --val-seqs "${VAL_SEQS}"
                 --eval-seq-len "${EVAL_SEQ_LEN}"
                 --gen-tokens "${GEN_TOKENS}"
+                --cuda-batch 128
                 --blimp "${BLIMP_PATH}"
+                --blimp-per-uid "${BLIMP_PER_UID}"
                 --arc-easy "${ARC_EASY_PATH}"
                 --out-jsonl "${OUT_JSONL}"
             )
@@ -299,6 +302,70 @@ for REGIME in "${REGIMES[@]}"; do
 done
 
 if [[ "${DRY_RUN}" -eq 0 && -f "${OUT_JSONL}" ]]; then
+    echo ""
+    echo "=== Full BLiMP re-score for Pareto winners ==="
+    winners="$("${UV_BIN}" run --python 3.14 - "${OUT_JSONL}" <<'PY'
+import json, sys
+from collections import defaultdict
+rows = []
+with open(sys.argv[1], encoding="utf-8") as handle:
+    for line in handle:
+        if line.startswith("{"):
+            rows.append(json.loads(line))
+by_rung = defaultdict(list)
+for row in rows:
+    parts = str(row.get("label", "")).split("-")
+    if len(parts) >= 4:
+        by_rung[parts[1]].append(row)
+winners = []
+for group in by_rung.values():
+    winners.append(max(group, key=lambda r: float(r.get("quality_score", 0.0)))["label"])
+    winners.append(max(group, key=lambda r: float(r.get("cpu_pareto_score", 0.0)))["label"])
+for label in sorted(set(winners)):
+    print(label)
+PY
+)"
+    while IFS= read -r label; do
+        [[ -z "${label}" ]] && continue
+        quality_row="$(grep -F "\"label\": \"${label}\"" "${OUT_JSONL}" | tail -n 1 || true)"
+        if [[ "${quality_row}" == *'"blimp_full": true'* ]]; then
+            echo "    ${label} already has full BLiMP"
+            continue
+        fi
+        intel_relic="output/relics/${label}/targets/intel-cpu/${label}-intel-cpu.axino"
+        if [[ ! -f "${intel_relic}" ]]; then
+            echo "    missing relic for winner ${label}; skipping full BLiMP" >&2
+            continue
+        fi
+        echo "    full BLiMP for winner ${label}"
+        grep -vF "\"label\": \"${label}\"" "${OUT_JSONL}" > "${OUT_JSONL}.tmp" || true
+        mv "${OUT_JSONL}.tmp" "${OUT_JSONL}"
+        winner_cmd=(
+            "${BENCH_BIN}"
+            --relic "${intel_relic}"
+            --label "${label}"
+            --val-seqs "${VAL_SEQS}"
+            --eval-seq-len "${EVAL_SEQ_LEN}"
+            --gen-tokens "${GEN_TOKENS}"
+            --cuda-batch 128
+            --blimp "${BLIMP_PATH}"
+            --blimp-per-uid 0
+            --arc-easy "${ARC_EASY_PATH}"
+            --out-jsonl "${OUT_JSONL}"
+        )
+        # Recover corpus flags from the rung name when the default layout is used.
+        rung="${label#axino-}"
+        rung="${rung%%-*}"
+        regime="${label##*-}"
+        if [[ -f "data/rungs/${regime}/${rung}.bin" ]]; then
+            winner_cmd+=(--data "data/rungs/${regime}/${rung}.bin" --dtype "${DTYPE}" --val-tokens "${VAL_TOKENS}")
+        fi
+        if [[ -n "${VOCAB_PATH}" ]]; then
+            winner_cmd+=(--vocab "${VOCAB_PATH}")
+        fi
+        "${winner_cmd[@]}"
+    done <<< "${winners}"
+
     echo ""
     echo "=== Axino Scaling Regression Summary (${OUT_JSONL}) ==="
     "${BENCH_BIN}" --show-table "${OUT_JSONL}"

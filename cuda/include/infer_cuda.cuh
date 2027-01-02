@@ -257,6 +257,204 @@ __global__ inline void gelu_inplace_kernel(float* __restrict__ x, uint32_t n) {
     }
 }
 
+__global__ inline void embed_mxfp6_batch_kernel(const uint8_t* __restrict__ emb_data,
+                                                const uint8_t* __restrict__ emb_scales,
+                                                float* __restrict__ out,
+                                                const uint32_t* __restrict__ token_ids,
+                                                uint32_t d_model,
+                                                uint32_t batch) {
+    const uint32_t gid = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t n = batch * d_model;
+    if (gid >= n) {
+        return;
+    }
+    const uint32_t b = gid / d_model;
+    const uint32_t c = gid % d_model;
+    out[gid] = unpack_mxfp6_e2m3_dev(emb_data, emb_scales, static_cast<size_t>(token_ids[b]) * d_model + c);
+}
+
+__global__ inline void rmsnorm_batch_kernel(const float* __restrict__ x,
+                                            const float* __restrict__ g,
+                                            float* __restrict__ y,
+                                            uint32_t d_model,
+                                            float eps) {
+    __shared__ float s_sum[128];
+    const uint32_t b = blockIdx.x;
+    const uint32_t tid = threadIdx.x;
+    const float* xb = x + static_cast<size_t>(b) * d_model;
+    float* yb = y + static_cast<size_t>(b) * d_model;
+    float local = 0.0f;
+    for (uint32_t c = tid; c < d_model; c += blockDim.x) {
+        const float v = xb[c];
+        local += v * v;
+    }
+    s_sum[tid] = local;
+    __syncthreads();
+    for (uint32_t off = blockDim.x >> 1; off > 0u; off >>= 1) {
+        if (tid < off) {
+            s_sum[tid] += s_sum[tid + off];
+        }
+        __syncthreads();
+    }
+    const float inv_rms = rsqrtf(s_sum[0] / static_cast<float>(d_model) + eps);
+    __syncthreads();
+    for (uint32_t c = tid; c < d_model; c += blockDim.x) {
+        yb[c] = xb[c] * inv_rms * g[c];
+    }
+}
+
+__global__ inline void mxfp6_e2m3_gemm_kernel(const uint8_t* __restrict__ w_data,
+                                              const uint8_t* __restrict__ w_scales,
+                                              const float* __restrict__ x,
+                                              float* __restrict__ y,
+                                              uint32_t batch,
+                                              uint32_t out_dim,
+                                              uint32_t in_dim,
+                                              int accumulate) {
+    const uint32_t warp_id = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t total = batch * out_dim;
+    if (warp_id >= total) {
+        return;
+    }
+    const uint32_t b = warp_id / out_dim;
+    const uint32_t row = warp_id % out_dim;
+    const float* xb = x + static_cast<size_t>(b) * in_dim;
+    const size_t row_base = static_cast<size_t>(row) * static_cast<size_t>(in_dim);
+    float acc = 0.0f;
+    for (uint32_t k = lane; k < in_dim; k += 32u) {
+        acc += unpack_mxfp6_e2m3_dev(w_data, w_scales, row_base + k) * xb[k];
+    }
+    acc = warp_sum(acc);
+    if (lane == 0u) {
+        float* yb = y + static_cast<size_t>(b) * out_dim;
+        yb[row] = accumulate ? (yb[row] + acc) : acc;
+    }
+}
+
+__global__ inline void rope_kv_cache_batch_kernel(const float* __restrict__ qkv,
+                                                  const float* __restrict__ rope_cos,
+                                                  const float* __restrict__ rope_sin,
+                                                  float* __restrict__ q_out,
+                                                  float* __restrict__ k_cache,
+                                                  float* __restrict__ v_cache,
+                                                  const uint32_t* __restrict__ pos,
+                                                  uint32_t d_model,
+                                                  uint32_t n_heads,
+                                                  uint32_t head_dim,
+                                                  uint32_t seq_len,
+                                                  uint32_t n_layers,
+                                                  uint32_t layer,
+                                                  uint32_t batch) {
+    const uint32_t half = head_dim >> 1;
+    const uint32_t gid = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t per = n_heads * half;
+    if (gid >= batch * per) {
+        return;
+    }
+    const uint32_t b = gid / per;
+    const uint32_t local = gid % per;
+    const uint32_t h = local / half;
+    const uint32_t pair = local % half;
+    const uint32_t p = pos[b];
+    const float cs = rope_cos[p * half + pair];
+    const float sn = rope_sin[p * half + pair];
+    const float* qkv_b = qkv + static_cast<size_t>(b) * 3u * d_model;
+    float* q_b = q_out + static_cast<size_t>(b) * d_model;
+    const uint32_t off_h = h * head_dim + 2u * pair;
+    const float q0 = qkv_b[off_h];
+    const float q1 = qkv_b[off_h + 1u];
+    q_b[off_h] = q0 * cs - q1 * sn;
+    q_b[off_h + 1u] = q0 * sn + q1 * cs;
+    const float k0 = qkv_b[d_model + off_h];
+    const float k1 = qkv_b[d_model + off_h + 1u];
+    const size_t kv_dst =
+        ((((static_cast<size_t>(b) * n_layers + layer) * n_heads + h) * seq_len + p) * head_dim) + 2u * pair;
+    k_cache[kv_dst] = k0 * cs - k1 * sn;
+    k_cache[kv_dst + 1u] = k0 * sn + k1 * cs;
+    v_cache[kv_dst] = qkv_b[2u * d_model + off_h];
+    v_cache[kv_dst + 1u] = qkv_b[2u * d_model + off_h + 1u];
+}
+
+__global__ inline void causal_mha_decode_batch_kernel(const float* __restrict__ q,
+                                                      const float* __restrict__ k_cache,
+                                                      const float* __restrict__ v_cache,
+                                                      float* __restrict__ att_scores,
+                                                      float* __restrict__ attn_out,
+                                                      const uint32_t* __restrict__ pos,
+                                                      uint32_t n_heads,
+                                                      uint32_t head_dim,
+                                                      uint32_t seq_len,
+                                                      uint32_t n_layers,
+                                                      uint32_t layer,
+                                                      float scale) {
+    const uint32_t bh = blockIdx.x;
+    const uint32_t b = bh / n_heads;
+    const uint32_t h = bh % n_heads;
+    __shared__ float s_buf[128];
+    const uint32_t tid = threadIdx.x;
+    const uint32_t p = pos[b];
+    const uint32_t len = p + 1u;
+    const float* qh = q + static_cast<size_t>(b) * n_heads * head_dim + h * head_dim;
+    const float* kh = k_cache + (((static_cast<size_t>(b) * n_layers + layer) * n_heads + h) * seq_len) * head_dim;
+    const float* vh = v_cache + (((static_cast<size_t>(b) * n_layers + layer) * n_heads + h) * seq_len) * head_dim;
+    float* scores = att_scores + static_cast<size_t>(bh) * seq_len;
+
+    float local_max = -INFINITY;
+    for (uint32_t j = tid; j < len; j += blockDim.x) {
+        const float* kj = kh + static_cast<size_t>(j) * head_dim;
+        float dot = 0.0f;
+        for (uint32_t c = 0u; c < head_dim; ++c) {
+            dot += qh[c] * kj[c];
+        }
+        const float sc = dot * scale;
+        scores[j] = sc;
+        if (sc > local_max) {
+            local_max = sc;
+        }
+    }
+    s_buf[tid] = local_max;
+    __syncthreads();
+    for (uint32_t off = blockDim.x >> 1; off > 0u; off >>= 1) {
+        if (tid < off && s_buf[tid + off] > s_buf[tid]) {
+            s_buf[tid] = s_buf[tid + off];
+        }
+        __syncthreads();
+    }
+    const float max_val = s_buf[0];
+    __syncthreads();
+
+    float local_sum = 0.0f;
+    for (uint32_t j = tid; j < len; j += blockDim.x) {
+        const float e = expf(scores[j] - max_val);
+        scores[j] = e;
+        local_sum += e;
+    }
+    s_buf[tid] = local_sum;
+    __syncthreads();
+    for (uint32_t off = blockDim.x >> 1; off > 0u; off >>= 1) {
+        if (tid < off) {
+            s_buf[tid] += s_buf[tid + off];
+        }
+        __syncthreads();
+    }
+    const float inv_sum = 1.0f / s_buf[0];
+    __syncthreads();
+    for (uint32_t j = tid; j < len; j += blockDim.x) {
+        scores[j] *= inv_sum;
+    }
+    __syncthreads();
+
+    float* out_h = attn_out + static_cast<size_t>(b) * n_heads * head_dim + h * head_dim;
+    for (uint32_t c = tid; c < head_dim; c += blockDim.x) {
+        float acc = 0.0f;
+        for (uint32_t j = 0u; j < len; ++j) {
+            acc += scores[j] * vh[static_cast<size_t>(j) * head_dim + c];
+        }
+        out_h[c] = acc;
+    }
+}
+
 }  // namespace cuda_infer_kernels
 
 // Ultra-lightweight, KV-cached, fused OCP MXFP6 E2M3 CUDA inference engine.
@@ -270,6 +468,20 @@ class CudaInferEngine {
     }
 
     ~CudaInferEngine() {
+        cudaFree(d_blogits_);
+        cudaFree(d_bmlp_);
+        cudaFree(d_battn_out_);
+        cudaFree(d_batt_scores_);
+        cudaFree(d_bv_cache_);
+        cudaFree(d_bk_cache_);
+        cudaFree(d_bq_);
+        cudaFree(d_bqkv_);
+        cudaFree(d_bnorm_);
+        cudaFree(d_bx_);
+        cudaFree(d_batch_pos_);
+        cudaFree(d_batch_tokens_);
+        cudaFree(d_v_snap_);
+        cudaFree(d_k_snap_);
         cudaFree(d_logits_);
         cudaFree(d_mlp_);
         cudaFree(d_attn_out_);
@@ -305,6 +517,25 @@ class CudaInferEngine {
     [[nodiscard]] const Axino6MHeader& header() const { return hdr_; }
     [[nodiscard]] size_t total_vram_bytes() const { return total_vram_bytes_; }
     [[nodiscard]] size_t weight_vram_bytes() const { return weight_vram_bytes_; }
+
+    void save_cache() {
+        const size_t n = k_cache_elems();
+        CUDA_CHECK(cudaMemcpyAsync(d_k_snap_, d_k_cache_, n * sizeof(float), cudaMemcpyDeviceToDevice, stream_));
+        CUDA_CHECK(cudaMemcpyAsync(d_v_snap_, d_v_cache_, n * sizeof(float), cudaMemcpyDeviceToDevice, stream_));
+        logits_snap_ = h_logits_;
+        CUDA_CHECK(cudaStreamSynchronize(stream_));
+    }
+
+    void save_prompt_snapshot(int&) { save_cache(); }
+    void restore_prompt_snapshot(int&) { restore_cache(); }
+
+    void restore_cache() {
+        const size_t n = k_cache_elems();
+        CUDA_CHECK(cudaMemcpyAsync(d_k_cache_, d_k_snap_, n * sizeof(float), cudaMemcpyDeviceToDevice, stream_));
+        CUDA_CHECK(cudaMemcpyAsync(d_v_cache_, d_v_snap_, n * sizeof(float), cudaMemcpyDeviceToDevice, stream_));
+        h_logits_ = logits_snap_;
+        CUDA_CHECK(cudaStreamSynchronize(stream_));
+    }
 
     // Runs one KV-cached forward token step on GPU and returns logits[vocab_size].
     const std::vector<float>& forward_token(uint32_t token_id, uint32_t pos) {
@@ -361,6 +592,76 @@ class CudaInferEngine {
         CUDA_CHECK(cudaStreamSynchronize(stream_));
         return h_logits_;
     }
+
+    // Batched KV-cached decode. tokens[b] is consumed at positions[b] for each sequence.
+    // Returns host logits laid out as [batch, vocab_size]. One sync for the whole batch.
+    const std::vector<float>& forward_batch(const uint32_t* tokens, const uint32_t* positions, uint32_t batch) {
+        if (batch == 0u) {
+            throw std::invalid_argument("forward_batch batch must be > 0");
+        }
+        ensure_batch_capacity(batch);
+        const uint32_t d = hdr_.d_model;
+        const uint32_t ff = hdr_.d_ff;
+        const uint32_t H = hdr_.n_heads;
+        const uint32_t Dh = d / H;
+        const uint32_t V = hdr_.vocab_size;
+        const float attn_scale = 1.0f / std::sqrt(static_cast<float>(Dh));
+        for (uint32_t b = 0; b < batch; ++b) {
+            if (positions[b] >= hdr_.seq_len) {
+                throw std::runtime_error("position exceeded model seq_len");
+            }
+            if (tokens[b] >= hdr_.vocab_size) {
+                throw std::invalid_argument("token id is >= vocab_size");
+            }
+        }
+
+        using namespace cuda_infer_kernels;
+        constexpr uint32_t kThreads = 128u;
+        CUDA_CHECK(cudaMemcpyAsync(d_batch_tokens_, tokens, batch * sizeof(uint32_t), cudaMemcpyHostToDevice, stream_));
+        CUDA_CHECK(cudaMemcpyAsync(d_batch_pos_, positions, batch * sizeof(uint32_t), cudaMemcpyHostToDevice, stream_));
+
+        auto gemm = [&](const MxFp6DeviceBuffer& w, const float* x, float* y, uint32_t out_dim, uint32_t in_dim, int accum) {
+            const uint32_t warps = batch * out_dim;
+            const uint32_t blocks = (warps * 32u + kThreads - 1u) / kThreads;
+            mxfp6_e2m3_gemm_kernel<<<blocks, kThreads, 0, stream_>>>(
+                w.d_data, w.d_scales, x, y, batch, out_dim, in_dim, accum);
+        };
+
+        const uint32_t embed_n = batch * d;
+        embed_mxfp6_batch_kernel<<<(embed_n + kThreads - 1u) / kThreads, kThreads, 0, stream_>>>(
+            embed_.d_data, embed_.d_scales, d_bx_, d_batch_tokens_, d, batch);
+
+        const uint32_t rope_n = batch * H * (Dh >> 1);
+        for (uint32_t l = 0; l < hdr_.n_layers; ++l) {
+            const auto& layer = layers_[l];
+            rmsnorm_batch_kernel<<<batch, kThreads, 0, stream_>>>(d_bx_, layer.attn_norm, d_bnorm_, d, 1e-6f);
+            gemm(layer.qkv, d_bnorm_, d_bqkv_, 3u * d, d, 0);
+            rope_kv_cache_batch_kernel<<<(rope_n + kThreads - 1u) / kThreads, kThreads, 0, stream_>>>(
+                d_bqkv_, d_rope_cos_, d_rope_sin_, d_bq_, d_bk_cache_, d_bv_cache_, d_batch_pos_,
+                d, H, Dh, hdr_.seq_len, hdr_.n_layers, l, batch);
+            causal_mha_decode_batch_kernel<<<batch * H, kThreads, 0, stream_>>>(
+                d_bq_, d_bk_cache_, d_bv_cache_, d_batt_scores_, d_battn_out_, d_batch_pos_,
+                H, Dh, hdr_.seq_len, hdr_.n_layers, l, attn_scale);
+            gemm(layer.attn_proj, d_battn_out_, d_bx_, d, d, 1);
+
+            rmsnorm_batch_kernel<<<batch, kThreads, 0, stream_>>>(d_bx_, layer.mlp_norm, d_bnorm_, d, 1e-6f);
+            gemm(layer.mlp_fc, d_bnorm_, d_bmlp_, ff, d, 0);
+            gelu_inplace_kernel<<<(batch * ff + kThreads - 1u) / kThreads, kThreads, 0, stream_>>>(d_bmlp_, batch * ff);
+            gemm(layer.mlp_proj, d_bmlp_, d_bx_, d, ff, 1);
+        }
+
+        rmsnorm_batch_kernel<<<batch, kThreads, 0, stream_>>>(d_bx_, d_final_norm_, d_bnorm_, d, 1e-6f);
+        gemm(lm_head_, d_bnorm_, d_blogits_, V, d, 0);
+        CUDA_CHECK(cudaGetLastError());
+        h_batch_logits_.resize(static_cast<size_t>(batch) * V);
+        CUDA_CHECK(cudaMemcpyAsync(h_batch_logits_.data(), d_blogits_,
+                                   static_cast<size_t>(batch) * V * sizeof(float),
+                                   cudaMemcpyDeviceToHost, stream_));
+        CUDA_CHECK(cudaStreamSynchronize(stream_));
+        return h_batch_logits_;
+    }
+
+    [[nodiscard]] uint32_t vocab_size() const { return hdr_.vocab_size; }
 
     std::vector<uint32_t> generate(const std::vector<uint32_t>& prompt,
                                    int max_new_tokens,
@@ -519,7 +820,62 @@ class CudaInferEngine {
         alloc_f(&d_attn_out_, d);
         alloc_f(&d_mlp_, ff);
         alloc_f(&d_logits_, hdr_.vocab_size);
+        alloc_f(&d_k_snap_, static_cast<size_t>(hdr_.n_layers) * H * S * Dh);
+        alloc_f(&d_v_snap_, static_cast<size_t>(hdr_.n_layers) * H * S * Dh);
         h_logits_.resize(hdr_.vocab_size);
+        logits_snap_.resize(hdr_.vocab_size);
+    }
+
+    [[nodiscard]] size_t k_cache_elems() const {
+        return static_cast<size_t>(hdr_.n_layers) * hdr_.n_heads * hdr_.seq_len * (hdr_.d_model / hdr_.n_heads);
+    }
+
+    void ensure_batch_capacity(uint32_t batch) {
+        if (batch <= batch_capacity_) {
+            return;
+        }
+        auto free_f = [](float*& p) {
+            if (p != nullptr) {
+                cudaFree(p);
+                p = nullptr;
+            }
+        };
+        free_f(d_bx_);
+        free_f(d_bnorm_);
+        free_f(d_bqkv_);
+        free_f(d_bq_);
+        free_f(d_bk_cache_);
+        free_f(d_bv_cache_);
+        free_f(d_batt_scores_);
+        free_f(d_battn_out_);
+        free_f(d_bmlp_);
+        free_f(d_blogits_);
+        if (d_batch_tokens_ != nullptr) cudaFree(d_batch_tokens_);
+        if (d_batch_pos_ != nullptr) cudaFree(d_batch_pos_);
+        d_batch_tokens_ = nullptr;
+        d_batch_pos_ = nullptr;
+
+        const size_t d = hdr_.d_model;
+        const size_t ff = hdr_.d_ff;
+        const size_t H = hdr_.n_heads;
+        const size_t Dh = d / H;
+        const size_t S = hdr_.seq_len;
+        auto alloc_f = [&](float** p, size_t n) {
+            CUDA_CHECK(cudaMalloc(p, n * sizeof(float)));
+        };
+        alloc_f(&d_bx_, static_cast<size_t>(batch) * d);
+        alloc_f(&d_bnorm_, static_cast<size_t>(batch) * d);
+        alloc_f(&d_bqkv_, static_cast<size_t>(batch) * 3u * d);
+        alloc_f(&d_bq_, static_cast<size_t>(batch) * d);
+        alloc_f(&d_bk_cache_, static_cast<size_t>(batch) * hdr_.n_layers * H * S * Dh);
+        alloc_f(&d_bv_cache_, static_cast<size_t>(batch) * hdr_.n_layers * H * S * Dh);
+        alloc_f(&d_batt_scores_, static_cast<size_t>(batch) * H * S);
+        alloc_f(&d_battn_out_, static_cast<size_t>(batch) * d);
+        alloc_f(&d_bmlp_, static_cast<size_t>(batch) * ff);
+        alloc_f(&d_blogits_, static_cast<size_t>(batch) * hdr_.vocab_size);
+        CUDA_CHECK(cudaMalloc(&d_batch_tokens_, static_cast<size_t>(batch) * sizeof(uint32_t)));
+        CUDA_CHECK(cudaMalloc(&d_batch_pos_, static_cast<size_t>(batch) * sizeof(uint32_t)));
+        batch_capacity_ = batch;
     }
 
     Axino6MHeader hdr_{};
@@ -544,7 +900,25 @@ class CudaInferEngine {
     float* d_attn_out_ = nullptr;
     float* d_mlp_ = nullptr;
     float* d_logits_ = nullptr;
+    float* d_k_snap_ = nullptr;
+    float* d_v_snap_ = nullptr;
     std::vector<float> h_logits_;
+    std::vector<float> logits_snap_;
+
+    uint32_t batch_capacity_ = 0;
+    float* d_bx_ = nullptr;
+    float* d_bnorm_ = nullptr;
+    float* d_bqkv_ = nullptr;
+    float* d_bq_ = nullptr;
+    float* d_bk_cache_ = nullptr;
+    float* d_bv_cache_ = nullptr;
+    float* d_batt_scores_ = nullptr;
+    float* d_battn_out_ = nullptr;
+    float* d_bmlp_ = nullptr;
+    float* d_blogits_ = nullptr;
+    uint32_t* d_batch_tokens_ = nullptr;
+    uint32_t* d_batch_pos_ = nullptr;
+    std::vector<float> h_batch_logits_;
 };
 
 }  // namespace axino

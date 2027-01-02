@@ -264,6 +264,24 @@ inline std::vector<BlimpItem> load_blimp_jsonl(const std::filesystem::path& path
     return out;
 }
 
+inline std::vector<BlimpItem> subset_blimp_per_uid(const std::vector<BlimpItem>& items, int per_uid) {
+    if (per_uid <= 0) return items;
+    std::vector<BlimpItem> out;
+    std::string current;
+    int kept = 0;
+    for (const auto& item : items) {
+        if (item.uid != current) {
+            current = item.uid;
+            kept = 0;
+        }
+        if (kept < per_uid) {
+            out.push_back(item);
+            ++kept;
+        }
+    }
+    return out;
+}
+
 inline std::vector<ArcEasyItem> load_arc_easy_jsonl(const std::filesystem::path& path) {
     std::ifstream in(path);
     if (!in) throw std::runtime_error("failed to open ARC-Easy JSONL: " + path.string());

@@ -95,8 +95,16 @@ $(INFER_INTEL_BIN): infer/infer_intel_cpu.cpp include/infer_intel_cpu.hpp includ
 $(INFER_APPLE_BIN): metal/axino_metal.mm metal/axino.metal include/export_targets.hpp include/fp6.cuh | check-darwin $(BUILD_DIR)
 	clang++ $(METAL_FLAGS) metal/axino_metal.mm -o $@
 
-$(BENCH_BIN): bench/axino_bench.cpp include/infer_intel_cpu.hpp include/standard_candles.hpp include/quality_probes.hpp include/eval_sets.hpp include/tokenizer_vocab.hpp include/data.hpp include/export_targets.hpp include/fp6.cuh | $(BUILD_DIR)
+ifeq ($(UNAME_S),Darwin)
+$(BENCH_BIN): bench/axino_bench.cpp include/infer_intel_cpu.hpp include/quality_eval.hpp include/standard_candles.hpp include/quality_probes.hpp include/eval_sets.hpp include/tokenizer_vocab.hpp include/data.hpp include/export_targets.hpp include/fp6.cuh | $(BUILD_DIR)
 	$(CXX) $(INTEL_CPU_FLAGS) bench/axino_bench.cpp -o $@
+else
+$(BUILD_DIR)/quality_cuda.o: bench/quality_cuda.cu include/quality_cuda.hpp include/quality_eval.hpp include/infer_cuda.cuh include/export_targets.hpp include/fp6.cuh | check-nvcc $(BUILD_DIR)
+	$(NVCC) $(NVCCFLAGS) -c bench/quality_cuda.cu -o $@
+
+$(BENCH_BIN): bench/axino_bench.cpp $(BUILD_DIR)/quality_cuda.o include/infer_intel_cpu.hpp include/quality_eval.hpp include/quality_cuda.hpp include/standard_candles.hpp include/quality_probes.hpp include/eval_sets.hpp include/tokenizer_vocab.hpp include/data.hpp include/export_targets.hpp include/fp6.cuh | check-nvcc $(BUILD_DIR)
+	$(CXX) $(INTEL_CPU_FLAGS) -DAXINO_BENCH_CUDA bench/axino_bench.cpp $(BUILD_DIR)/quality_cuda.o -o $@ -L/usr/local/cuda/lib64 -lcudart
+endif
 
 $(TEST_HOST_BIN): tests/test_host.cpp include/config.hpp include/data.hpp include/metrics.hpp include/relic.hpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) tests/test_host.cpp -o $@
