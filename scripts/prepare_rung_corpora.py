@@ -2,11 +2,15 @@
 from __future__ import annotations
 
 import argparse
+import fcntl
 import hashlib
 import json
+import os
 import shutil
 import subprocess
 import sys
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 import numpy as np
@@ -39,6 +43,24 @@ DEFAULT_VAL_TOKENS = 10_000_000
 DATASET_PREFIX = "sample/100BT/"
 SEED_CORPUS = Path("data/fineweb_edu_100M.bin")
 SEED_META = Path("data/meta.json")
+
+
+@contextmanager
+def corpus_prep_lock() -> Iterator[None]:
+    lock_path = REPO_ROOT / "data" / ".prepare_rung_corpora.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with lock_path.open("a+", encoding="utf-8") as handle:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
+def close_memmap(array: np.memmap) -> None:
+    mapping = getattr(array, "_mmap", None)
+    if mapping is not None:
+        mapping.close()
 
 
 def write_json(path: Path, payload: dict[str, object]) -> None:
@@ -239,17 +261,23 @@ def slice_rung(
     )
     out.parent.mkdir(parents=True, exist_ok=True)
     master_tokens = master_train_tokens + val_tokens
+    tmp = out.with_name(f"{out.name}.{os.getpid()}.tmp")
     src = np.memmap(master, dtype=np.uint16, mode="r", shape=(master_tokens,))
-    tmp = out.with_suffix(out.suffix + ".tmp")
     dst = np.memmap(tmp, dtype=np.uint16, mode="w+", shape=(total_tokens,))
-    chunk = 8_000_000
-    for start in range(0, train_tokens, chunk):
-        end = min(train_tokens, start + chunk)
-        dst[start:end] = src[start:end]
-    dst[train_tokens:] = src[master_train_tokens:]
-    dst.flush()
-    del dst
-    del src
+    try:
+        chunk = 8_000_000
+        for start in range(0, train_tokens, chunk):
+            end = min(train_tokens, start + chunk)
+            dst[start:end] = src[start:end]
+        dst[train_tokens:] = src[master_train_tokens:]
+        dst.flush()
+    finally:
+        close_memmap(dst)
+        close_memmap(src)
+        del dst
+        del src
+    if not tmp.exists():
+        raise FileNotFoundError(f"rung slice temp file disappeared before replace: {tmp}")
     tmp.replace(out)
     write_json(
         meta_path,
@@ -303,30 +331,31 @@ def main() -> None:
             digest.update(block)
     tokenizer_sha256 = digest.hexdigest()
 
-    for regime in regimes:
-        master_train = max(RUNG_BUDGETS[rung][regime] for rung in rungs)
-        master, master_meta_path = prepare_master(
-            regime,
-            master_train,
-            args.val_tokens,
-            tokenizer,
-            tokenizer_sha256,
-            args.dataset_prefix,
-        )
-        master_meta = json.loads(master_meta_path.read_text(encoding="utf-8"))
-        for rung in rungs:
-            slice_rung(
-                master,
-                master_train,
-                rung,
+    with corpus_prep_lock():
+        for regime in regimes:
+            master_train = max(RUNG_BUDGETS[rung][regime] for rung in rungs)
+            master, master_meta_path = prepare_master(
                 regime,
-                RUNG_BUDGETS[rung][regime],
+                master_train,
                 args.val_tokens,
-                master_meta,
+                tokenizer,
+                tokenizer_sha256,
                 args.dataset_prefix,
             )
-            out, meta_path = rung_paths(regime, rung)
-            print(f"ready {regime} {rung}: {out} meta={meta_path}", flush=True)
+            master_meta = json.loads(master_meta_path.read_text(encoding="utf-8"))
+            for rung in rungs:
+                slice_rung(
+                    master,
+                    master_train,
+                    rung,
+                    regime,
+                    RUNG_BUDGETS[rung][regime],
+                    args.val_tokens,
+                    master_meta,
+                    args.dataset_prefix,
+                )
+                out, meta_path = rung_paths(regime, rung)
+                print(f"ready {regime} {rung}: {out} meta={meta_path}", flush=True)
 
 
 if __name__ == "__main__":

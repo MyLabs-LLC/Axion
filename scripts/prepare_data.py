@@ -63,6 +63,12 @@ def file_sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+def next_prepare_chunk(pos: int, resume_at: int, target: int, chunk_size: int, available: int) -> int:
+    """Return the next write/validate length, stopping exactly on a resume boundary."""
+    limit = resume_at if pos < resume_at else target
+    return min(chunk_size, available, max(0, limit - pos))
+
+
 def write_json(path: Path, payload: dict[str, object]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_suffix(path.suffix + ".tmp")
@@ -168,8 +174,8 @@ def main() -> None:
             raise FileNotFoundError(
                 f"resume requires {progress_path} or an explicitly verified --resume-tokens boundary"
             )
-        if resume_at < 0 or resume_at > args.tokens or resume_at % args.chunk_size:
-            raise ValueError("resume boundary must be a chunk-aligned token count within the target corpus")
+        if resume_at < 0 or resume_at > args.tokens:
+            raise ValueError("resume boundary must be within the target corpus")
         if out.stat().st_size < resume_at * np.dtype(np.uint16).itemsize:
             raise ValueError(f"token file is shorter than the requested resume boundary: {out}")
         with out.open("r+b") as handle:
@@ -227,13 +233,13 @@ def main() -> None:
         buffer.append(tokenizer.eos_id())
         docs += 1
         while len(buffer) >= args.chunk_size and pos < args.tokens:
-            n = min(args.chunk_size, args.tokens - pos)
+            n = next_prepare_chunk(pos, resume_at, args.tokens, args.chunk_size, len(buffer))
             consume(buffer[:n])
             del buffer[:n]
         if pos >= args.tokens:
             break
     if pos < args.tokens and buffer:
-        n = min(len(buffer), args.tokens - pos)
+        n = next_prepare_chunk(pos, resume_at, args.tokens, len(buffer), len(buffer))
         consume(buffer[:n])
     tokens.flush()
     if pos < args.tokens:
