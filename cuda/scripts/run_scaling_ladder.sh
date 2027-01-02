@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Axino 1M -> 128M Scaling Regression & Layer-Depth Sweep Runner (release/0.0.2)
+# Axino 1M -> 512M Scaling Regression & Layer-Depth Sweep Runner (release/0.0.3)
 # Trains each rung on CUDA in OCP MXFP6, auto-exports all 3 inference targets
 # (CUDA, Apple Silicon Metal, Intel Linux CPU), scores the quality suite including BLiMP and ARC-Easy,
 # and prints the live Pareto scaling table.
@@ -35,7 +35,7 @@ BLIMP_PER_UID="50"
 usage() {
     cat <<EOF
 Usage: $0 [options]
-  --rung RUNG         1m | 2m | 4m | 8m | 16m | 32m | 64m | 128m | all (default: 1m)
+  --rung RUNG         1m | 2m | 4m | 8m | 16m | 32m | 64m | 128m | 256m | 512m | all (default: 1m)
   --regime MODE       smoke (2x tok/param) | chinchilla (20x) | overtrain (50x) | supertrain (100x) | all (default: chinchilla)
                       all runs chinchilla, overtrain, and supertrain; smoke stays a separate explicit regime
   --sweep-depth       Test 3 depth/width shapes (shallow, balanced, deep) at each rung
@@ -112,59 +112,73 @@ rung_specs() {
     local sweep="$2"
     case "${r}" in
         1m)
-            echo "balanced 64 10 2 256 512 8 8 4.0e-3 4.0e-4 63 621 1553 3105"
+            echo "balanced 64 10 2 256 512 64 1 4.0e-3 4.0e-4 63 621 1553 3105"
             if [[ "${sweep}" -eq 1 ]]; then
-                echo "shallow  96 2  3 384 512 8 8 4.0e-3 4.0e-4 62 616 1539 3077"
-                echo "deep     64 12 2 256 512 8 8 4.0e-3 4.0e-4 69 681 1703 3405"
+                echo "shallow  96 2  3 384 512 64 1 4.0e-3 4.0e-4 62 616 1539 3077"
+                echo "deep     64 12 2 256 512 64 1 4.0e-3 4.0e-4 69 681 1703 3405"
             fi
             ;;
         2m)
-            echo "balanced 128 6  4 512 512 8 8 3.0e-3 3.0e-4 137 1362 3403 6806"
+            echo "balanced 128 6  4 512 512 64 1 3.0e-3 3.0e-4 137 1362 3403 6806"
             if [[ "${sweep}" -eq 1 ]]; then
-                echo "shallow  160 3  5 640 512 8 8 3.0e-3 3.0e-4 137 1364 3409 6816"
-                echo "deep     96  13 3 384 512 8 8 3.0e-3 3.0e-4 136 1360 3399 6796"
+                echo "shallow  160 3  5 640 512 64 1 3.0e-3 3.0e-4 137 1364 3409 6816"
+                echo "deep     96  13 3 384 512 64 1 3.0e-3 3.0e-4 136 1360 3399 6796"
             fi
             ;;
         4m)
-            echo "balanced 192 6 6 768 512 8 16 2.4e-3 2.4e-4 130 1291 3227 6454"
+            echo "balanced 192 6 6 768 512 64 2 2.4e-3 2.4e-4 130 1291 3227 6454"
             if [[ "${sweep}" -eq 1 ]]; then
-                echo "shallow  224 4 7 896 512 8 16 2.4e-3 2.4e-4 130 1297 3241 6479"
-                echo "deep     160 9 5 640 512 8 16 2.4e-3 2.4e-4 125 1246 3115 6224"
+                echo "shallow  224 4 7 896 512 64 2 2.4e-3 2.4e-4 130 1297 3241 6479"
+                echo "deep     160 9 5 640 512 64 2 2.4e-3 2.4e-4 125 1246 3115 6224"
             fi
             ;;
         8m)
-            echo "balanced 256 8  8 1024 512 8 16 2.0e-3 2.0e-4 257 2562 6404 12807"
+            echo "balanced 256 8  8 1024 512 64 2 2.0e-3 2.0e-4 257 2562 6404 12807"
             if [[ "${sweep}" -eq 1 ]]; then
-                echo "shallow  320 5  5 1280 512 8 16 2.0e-3 2.0e-4 268 2676 6689 13381"
-                echo "deep     192 15 6 768  512 8 16 2.0e-3 2.0e-4 251 2506 6265 12535"
+                echo "shallow  320 5  5 1280 512 64 2 2.0e-3 2.0e-4 268 2676 6689 13381"
+                echo "deep     192 15 6 768  512 64 2 2.0e-3 2.0e-4 251 2506 6265 12535"
             fi
             ;;
         16m)
-            echo "balanced 384 7  6 1536 512 8 16 1.5e-3 1.5e-4 475 4742 11855 23709"
+            echo "balanced 384 7  6 1536 512 64 2 1.5e-3 1.5e-4 475 4742 11855 23709"
             if [[ "${sweep}" -eq 1 ]]; then
-                echo "shallow  448 5  7 1792 512 8 16 1.5e-3 1.5e-4 480 4798 11995 23983"
-                echo "deep     320 11 5 1280 512 8 16 1.5e-3 1.5e-4 493 4928 12320 24637"
+                echo "shallow  448 5  7 1792 512 64 2 1.5e-3 1.5e-4 480 4798 11995 23983"
+                echo "deep     320 11 5 1280 512 64 2 1.5e-3 1.5e-4 493 4928 12320 24637"
             fi
             ;;
         32m)
-            echo "balanced 512 9  8  2048 512 4 32 1.2e-3 1.2e-4 993 9923 24808 49615"
+            echo "balanced 512 9  8  2048 512 64 2 1.2e-3 1.2e-4 993 9923 24808 49615"
             if [[ "${sweep}" -eq 1 ]]; then
-                echo "shallow  640 5  10 2560 512 4 32 1.2e-3 1.2e-4 911 9104 22759 45511"
-                echo "deep     384 16 6  1536 512 4 32 1.2e-3 1.2e-4 961 9604 24010 48020"
+                echo "shallow  640 5  10 2560 512 64 2 1.2e-3 1.2e-4 911 9104 22759 45511"
+                echo "deep     384 16 6  1536 512 64 2 1.2e-3 1.2e-4 961 9604 24010 48020"
             fi
             ;;
         64m)
-            echo "balanced 640 12 10 2560 512 4 32 9.0e-4 9.0e-5 1961 19605 49013 98025"
+            echo "balanced 640 12 10 2560 512 64 2 9.0e-4 9.0e-5 1961 19605 49013 98025"
             if [[ "${sweep}" -eq 1 ]]; then
-                echo "shallow  768 8  12 3072 512 4 32 9.0e-4 9.0e-5 1921 19205 48012 96020"
-                echo "deep     512 19 8  2048 512 4 32 9.0e-4 9.0e-5 1953 19526 48814 97631"
+                echo "shallow  768 8  12 3072 512 64 2 9.0e-4 9.0e-5 1921 19205 48012 96020"
+                echo "deep     512 19 8  2048 512 64 2 9.0e-4 9.0e-5 1953 19526 48814 97631"
             fi
             ;;
         128m)
-            echo "balanced 768 17 12 3072 512 2 64 6.0e-4 6.0e-5 3865 38649 96621 193242"
+            echo "balanced 768 17 12 3072 512 32 4 6.0e-4 6.0e-5 3865 38649 96621 193242"
             if [[ "${sweep}" -eq 1 ]]; then
-                echo "shallow  896 12 14 3584 512 2 64 6.0e-4 6.0e-5 3753 37528 93819 187635"
-                echo "deep     640 25 10 2560 512 2 64 6.0e-4 6.0e-5 3911 39111 97778 195550"
+                echo "shallow  896 12 14 3584 512 32 4 6.0e-4 6.0e-5 3753 37528 93819 187635"
+                echo "deep     640 25 10 2560 512 32 4 6.0e-4 6.0e-5 3911 39111 97778 195550"
+            fi
+            ;;
+        256m)
+            echo "balanced 1024 20 16 4096 512 16 8 4.0e-4 4.0e-5 7937 79373 198432 396864"
+            if [[ "${sweep}" -eq 1 ]]; then
+                echo "shallow  1152 15 18 4608 512 16 8 4.0e-4 4.0e-5 7579 75791 189477 378954"
+                echo "deep     768 36 12 3072 512 16 8 4.0e-4 4.0e-5 7970 79697 199243 398486"
+            fi
+            ;;
+        512m)
+            echo "balanced 1408 21 22 5632 512 8 16 3.0e-4 3.0e-5 15600 155998 389996 779992"
+            if [[ "${sweep}" -eq 1 ]]; then
+                echo "shallow  1536 18 24 6144 512 8 16 3.0e-4 3.0e-5 15938 159377 398443 796887"
+                echo "deep     1024 40 16 4096 512 8 16 3.0e-4 3.0e-5 15619 156185 390463 780927"
             fi
             ;;
         *)
@@ -175,12 +189,12 @@ rung_specs() {
 }
 
 if [[ "${RUNG}" == "all" ]]; then
-    RUNGS=(1m 2m 4m 8m 16m 32m 64m 128m)
+    RUNGS=(1m 2m 4m 8m 16m 32m 64m 128m 256m 512m)
 else
     # Validate here: rung_specs runs inside a process substitution, where `exit` cannot stop
     # this script.
     case "${RUNG}" in
-        1m|2m|4m|8m|16m|32m|64m|128m) RUNGS=("${RUNG}") ;;
+        1m|2m|4m|8m|16m|32m|64m|128m|256m|512m) RUNGS=("${RUNG}") ;;
         *) echo "Unknown rung: ${RUNG}" >&2; usage; exit 2 ;;
     esac
 fi

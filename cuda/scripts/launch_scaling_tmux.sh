@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# End-to-end tmux launcher for Axino 1M -> 128M FineWeb-Edu scaling regression (release/0.0.2).
+# End-to-end tmux launcher for Axino 1M -> 512M FineWeb-Edu scaling regression (release/0.0.3).
 # Idempotently prepares the 4K SentencePiece tokenizer and FineWeb-Edu uint16 corpus
 # (with automatic --resume if a progress manifest exists), then runs run_scaling_ladder.sh.
 
@@ -32,7 +32,7 @@ usage() {
     cat <<EOF
 Usage: $0 [options]
   --session NAME      tmux session name (default: axino-ladder)
-  --rung RUNG         1m|2m|4m|8m|16m|32m|64m|128m|all (default: all)
+  --rung RUNG         1m|2m|4m|8m|16m|32m|64m|128m|256m|512m|all (default: all)
   --regime MODE       smoke (2x) | chinchilla (20x) | overtrain (50x) | supertrain (100x) | all (default: chinchilla)
                       all runs chinchilla, overtrain, and supertrain; smoke stays a separate explicit regime
   --sweep-depth       Also sweep shallow/balanced/deep layer configs at each rung

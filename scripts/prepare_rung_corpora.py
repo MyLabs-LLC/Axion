@@ -28,6 +28,9 @@ RUNG_BUDGETS: dict[str, dict[str, int]] = {
     "32m": {"smoke": 65_077_248, "chinchilla": 650_313_728, "overtrain": 1_625_817_088, "supertrain": 3_251_568_640},
     "64m": {"smoke": 128_516_096, "chinchilla": 1_284_833_280, "overtrain": 3_212_115_968, "supertrain": 6_424_166_400},
     "128m": {"smoke": 253_296_640, "chinchilla": 2_532_900_864, "overtrain": 6_332_153_856, "supertrain": 12_664_307_712},
+    # 256M/512M corpora cover the longest depth-sweep variant at 65,536 tokens/step.
+    "256m": {"smoke": 522_321_920, "chinchilla": 5_223_022_592, "overtrain": 13_057_589_248, "supertrain": 26_115_178_496},
+    "512m": {"smoke": 1_044_512_768, "chinchilla": 10_444_931_072, "overtrain": 26_112_360_448, "supertrain": 52_224_786_432},
 }
 RUNG_ORDER = tuple(RUNG_BUDGETS)
 REGIME_ORDER = ("smoke", "chinchilla", "overtrain", "supertrain")

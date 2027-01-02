@@ -127,9 +127,9 @@ For raw UTF-8 byte-level files (zero tokenizer required), pass `--dtype uint8 --
 
 Causal attention in `axino-1m` runs in fused FlashAttention-style FP32 kernels (online softmax, 32-row tiles, backward recomputes probabilities from a saved log-sum-exp). No `[B, H, S, S]` score or probability buffers are stored, and `head_dim` can be up to `128`. On an RTX 3090 at `S=512` this took the 2M rung from 169K to 447K tok/s (`--micro-batch 8`) and the 128M rung from 10.9K to 22.7K tok/s (`--micro-batch 2`, 29.5K at `--micro-batch 8`).
 
-## `1M → 128M` Model Scaling Regression (`release/0.0.2`)
+## `1M → 512M` Model Scaling Regression (`release/0.0.3`)
 
-See [SCALING_LADDER.md](SCALING_LADDER.md) for the complete `1M → 2M → 4M → 8M → 16M → 32M → 64M → 128M` FineWeb-Edu training commands, Smoke (`2×`) / Chinchilla (`20×`) / Overtrain (`50×`) / Supertrain (`100×`) token budgets, `--regime all`, layer-depth sweep matrix, and quality CPU benchmark runner with BLiMP and ARC-Easy (`cuda/scripts/run_scaling_ladder.sh`).
+See [SCALING_LADDER.md](SCALING_LADDER.md) for the complete `1M → 2M → 4M → 8M → 16M → 32M → 64M → 128M → 256M → 512M` FineWeb-Edu training commands, Smoke (`2×`) / Chinchilla (`20×`) / Overtrain (`50×`) / Supertrain (`100×`) token budgets, `--regime all`, layer-depth sweep matrix, and quality CPU benchmark runner with BLiMP and ARC-Easy (`cuda/scripts/run_scaling_ladder.sh`).
 
 ## Train on CUDA → Auto-Export & Run 3 Optimized Inference Targets
 
